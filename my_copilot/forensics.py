@@ -1,4 +1,4 @@
-"""Deterministic, language-agnostic Git, code, and build forensics engine."""
+"""Deterministic, language-agnostic Git, code, diff, and build forensics engine."""
 
 from __future__ import annotations
 
@@ -46,7 +46,9 @@ _SYMBOL_PATTERNS: list[re.Pattern[str]] = [
         r"^\s*(?:public|private|protected)\s+(?:static\s+)?[A-Za-z0-9_<>\[\],\s]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("
     ),
     # C/C++ top-level function (column 0)
-    re.compile(r"^(?:static\s+|inline\s+|virtual\s+)?[A-Za-z_][A-Za-z0-9_:*&<> ]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:const\s*)?\{?\s*$"),
+    re.compile(
+        r"^(?:static\s+|inline\s+|virtual\s+)?[A-Za-z_][A-Za-z0-9_:*&<> ]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:const\s*)?\{?\s*$"
+    ),
 ]
 
 _IMPORT_PATTERNS: list[re.Pattern[str]] = [
@@ -61,7 +63,7 @@ _MAGIC_CONST_RE = re.compile(
 )
 
 _BUGFIX_MSG_RE = re.compile(
-    r"\b(fix|bug|error|crash|race|edge|revert|broken|workaround|patch|retry|timeout|leak|overflow|deadlock)\b",
+    r"\b(fix|bug|error|crash|race|edge|revert|broken|workaround|patch|retry|timeout|leak|overflow|deadlock|hang|wrong)\b",
     re.IGNORECASE,
 )
 
@@ -69,6 +71,20 @@ _ERROR_LOG_RE = re.compile(
     r"(error:|fatal:|exception|traceback|failed|fail\b|assertionerror|segmentation fault|undefined reference|cannot find)",
     re.IGNORECASE,
 )
+
+_HUNK_HEADER_RE = re.compile(
+    r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(?:\s*(.*))?$"
+)
+
+_FILE_LINE_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(
+        r"""File\s+["']([^"']+)["'],\s+line\s+(\d+)""",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"([A-Za-z0-9_./\\-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|java|c|h|cpp|cc|hpp|go|rs)):(\d+)(?::\d+)?"
+    ),
+]
 
 
 @dataclass
@@ -95,6 +111,33 @@ class ConstantInfo:
     name: str
     value: str
     line_no: int
+
+
+@dataclass
+class DiffHunk:
+    commit_sha: str
+    commit_subject: str
+    path: str
+    old_start: int
+    new_start: int
+    new_end: int
+    removed_lines: list[str]
+    added_lines: list[str]
+    enclosing_symbol: str | None
+    patch_excerpt: str
+    exists_on_main: bool
+    is_bugfix: bool
+
+
+@dataclass
+class BuildErrorContext:
+    source: str  # "build" | "run"
+    path: str
+    line_no: int
+    start_line: int
+    end_line: int
+    error_line: str
+    code_snippet: str
 
 
 @dataclass
@@ -128,6 +171,8 @@ class RepoForensics:
     run_summary_lines: list[str]
     injection_hits: list[InjectionHit]
     heuristics: list[dict[str, Any]]
+    diff_hunks: list[DiffHunk] = field(default_factory=list)
+    build_error_contexts: list[BuildErrorContext] = field(default_factory=list)
 
 
 def _run_git(repo_path: str, args: list[str]) -> str:
@@ -137,6 +182,7 @@ def _run_git(repo_path: str, args: list[str]) -> str:
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=15,
         check=True,
     )
     return proc.stdout
@@ -144,7 +190,6 @@ def _run_git(repo_path: str, args: list[str]) -> str:
 
 def _analyze_git(repo_name: str, repo_path: str) -> tuple[list[CommitInfo], int, list[InjectionHit]]:
     """Parse full main-branch commit history, numstats, and author count (never leaking PII)."""
-    # Format: COMMIT|<sha>|<unix_ts>|<author_email_hash_key>|<subject>
     raw = _run_git(
         repo_path,
         ["log", "main", "--numstat", "--format=COMMIT|%H|%ct|%ae|%s"],
@@ -193,6 +238,281 @@ def _is_test_file(rel_path: str) -> bool:
         or name.startswith("test_")
         or name.endswith(("_test.py", ".test.js", ".spec.js", ".test.ts", "test.java", "_test.cpp", "_test.c"))
     )
+
+
+def _is_meaningful_code_path(rel_path: str) -> bool:
+    ext = Path(rel_path).suffix.lower()
+    name = Path(rel_path).name.lower()
+    if ext not in _LANG_BY_EXT:
+        return False
+    if name in {"__init__.py", "setup.py"}:
+        return False
+    return True
+
+
+def _resolve_symbol_for_line(
+    path: str,
+    line_no: int,
+    symbols_by_path: dict[str, list[SymbolInfo]],
+    header_hint: str,
+) -> str | None:
+    """Find the enclosing function/class name from extracted symbols or git's @@ header."""
+    for sym in symbols_by_path.get(path, []):
+        if sym.start_line <= line_no <= sym.end_line:
+            return sym.name
+    if header_hint:
+        for pat in _SYMBOL_PATTERNS:
+            m = pat.match(header_hint)
+            if m:
+                return m.group(1)
+        m_simple = re.search(r"\b([A-Za-z_][A-Za-z0-9_]{1,40})\s*\(", header_hint)
+        if m_simple and m_simple.group(1) not in {"if", "for", "while", "switch", "catch", "return"}:
+            return m_simple.group(1)
+    return None
+
+
+def _extract_commit_diffs(
+    repo_name: str,
+    repo_path: str,
+    commits: list[CommitInfo],
+    bugfix_commits: list[CommitInfo],
+    file_map: dict[str, list[str]],
+    symbols: list[SymbolInfo],
+    max_commits: int = 6,
+    max_hunks: int = 16,
+) -> tuple[list[DiffHunk], list[InjectionHit]]:
+    """Run real `git show --unified=3` on bugfix and key modification commits to capture exact diffs."""
+    if not commits:
+        return [], []
+
+    bugfix_shas = {c.sha for c in bugfix_commits}
+    target_commits: list[CommitInfo] = []
+    seen_shas: set[str] = set()
+
+    # 1. Prioritize bugfix commits first
+    for c in bugfix_commits:
+        if c.sha not in seen_shas:
+            target_commits.append(c)
+            seen_shas.add(c.sha)
+        if len(target_commits) >= max_commits:
+            break
+
+    # 2. Fill remaining slots with real modification commits (lines both deleted and added, skip root commit)
+    oldest_sha = commits[-1].sha if len(commits) > 1 else ""
+    if len(target_commits) < max_commits:
+        mod_candidates = [
+            c
+            for c in commits
+            if c.sha not in seen_shas
+            and c.sha != oldest_sha
+            and c.deleted > 0
+            and c.added > 0
+            and any(_is_meaningful_code_path(fp) and not _is_test_file(fp) for fp in c.files)
+        ]
+        # Prefer focused edits over huge rewrites (easier to probe cleanly)
+        mod_candidates.sort(key=lambda c: (abs(c.added + c.deleted - 25), c.sha))
+        for c in mod_candidates:
+            target_commits.append(c)
+            seen_shas.add(c.sha)
+            if len(target_commits) >= max_commits:
+                break
+
+    symbols_by_path: dict[str, list[SymbolInfo]] = {}
+    for sym in symbols:
+        symbols_by_path.setdefault(sym.path, []).append(sym)
+
+    hunks: list[DiffHunk] = []
+    hits: list[InjectionHit] = []
+
+    for commit in target_commits:
+        if len(hunks) >= max_hunks:
+            break
+        try:
+            raw_patch = _run_git(
+                repo_path,
+                ["show", "--unified=3", "--no-color", "--format=", commit.sha],
+            )
+        except Exception:
+            continue
+
+        cur_path: str | None = None
+        cur_old_start = 0
+        cur_new_start = 0
+        cur_new_end = 0
+        cur_header_ctx = ""
+        cur_removed: list[str] = []
+        cur_added: list[str] = []
+        cur_excerpt_lines: list[str] = []
+        in_hunk = False
+
+        def _flush_hunk() -> None:
+            nonlocal in_hunk, cur_removed, cur_added, cur_excerpt_lines
+            if not in_hunk or not cur_path:
+                in_hunk = False
+                return
+            if _is_meaningful_code_path(cur_path) and (cur_removed or cur_added):
+                # Ignore pure whitespace/comment-only churn if there is no real code change
+                meaningful_changes = [
+                    ln for ln in (cur_removed + cur_added) if ln.strip()
+                ]
+                if meaningful_changes:
+                    raw_excerpt = "\n".join(cur_excerpt_lines[:18])
+                    clean_excerpt, patch_hits = scan_and_quarantine(
+                        raw_excerpt, source=f"{repo_name}:diff:{commit.sha[:7]}:{cur_path}"
+                    )
+                    hits.extend(patch_hits)
+                    enclosing = _resolve_symbol_for_line(
+                        cur_path, cur_new_start, symbols_by_path, cur_header_ctx
+                    )
+                    hunks.append(
+                        DiffHunk(
+                            commit_sha=commit.sha,
+                            commit_subject=commit.subject,
+                            path=cur_path,
+                            old_start=cur_old_start,
+                            new_start=cur_new_start,
+                            new_end=cur_new_end,
+                            removed_lines=cur_removed[:8],
+                            added_lines=cur_added[:8],
+                            enclosing_symbol=enclosing,
+                            patch_excerpt=clean_excerpt,
+                            exists_on_main=cur_path in file_map,
+                            is_bugfix=commit.sha in bugfix_shas,
+                        )
+                    )
+            in_hunk = False
+            cur_removed = []
+            cur_added = []
+            cur_excerpt_lines = []
+
+        for line in raw_patch.splitlines():
+            if len(hunks) >= max_hunks:
+                break
+            if line.startswith("diff --git "):
+                _flush_hunk()
+                cur_path = None
+                continue
+            if line.startswith("+++ "):
+                target = line[4:].strip()
+                if target == "/dev/null":
+                    cur_path = None
+                elif target.startswith("b/"):
+                    cur_path = target[2:].strip().strip('"').replace("\\", "/")
+                else:
+                    cur_path = target.strip('"').replace("\\", "/")
+                continue
+            if line.startswith("--- "):
+                continue
+
+            hm = _HUNK_HEADER_RE.match(line)
+            if hm:
+                _flush_hunk()
+                if cur_path and _is_meaningful_code_path(cur_path):
+                    cur_old_start = int(hm.group(1))
+                    cur_new_start = int(hm.group(3))
+                    new_len = int(hm.group(4)) if hm.group(4) is not None else 1
+                    cur_new_end = max(cur_new_start, cur_new_start + max(1, new_len) - 1)
+                    cur_header_ctx = (hm.group(5) or "").strip()
+                    in_hunk = True
+                    cur_excerpt_lines = [line]
+                continue
+
+            if in_hunk:
+                if line.startswith("+") and not line.startswith("+++"):
+                    body = line[1:].rstrip()
+                    if body.strip():
+                        cur_added.append(body.strip())
+                    if len(cur_excerpt_lines) < 18:
+                        cur_excerpt_lines.append(line)
+                elif line.startswith("-") and not line.startswith("---"):
+                    body = line[1:].rstrip()
+                    if body.strip():
+                        cur_removed.append(body.strip())
+                    if len(cur_excerpt_lines) < 18:
+                        cur_excerpt_lines.append(line)
+                elif line.startswith(" "):
+                    if len(cur_excerpt_lines) < 18:
+                        cur_excerpt_lines.append(line)
+
+        _flush_hunk()
+
+    # Deterministic priority sort: bugfix non-test hunks with both removed & added lines first
+    hunks.sort(
+        key=lambda h: (
+            0 if h.is_bugfix else 1,
+            0 if not _is_test_file(h.path) else 1,
+            0 if (h.removed_lines and h.added_lines) else 1,
+            0 if h.exists_on_main else 1,
+            h.commit_sha,
+            h.path,
+            h.new_start,
+        )
+    )
+    return hunks[:max_hunks], hits
+
+
+def _extract_build_error_contexts(
+    repo_name: str,
+    build_error_lines: list[str],
+    run_error_lines: list[str],
+    file_map: dict[str, list[str]],
+) -> list[BuildErrorContext]:
+    """Locate exact file:line code context around build or runtime compiler/traceback errors."""
+    contexts: list[BuildErrorContext] = []
+    seen: set[tuple[str, int]] = set()
+    sorted_paths = sorted(file_map.keys())
+
+    def _match_repo_path(raw_path: str) -> str | None:
+        norm = raw_path.strip().replace("\\", "/").lstrip("./")
+        if norm in file_map:
+            return norm
+        for cand in sorted_paths:
+            if norm.endswith(f"/{cand}") or norm == cand:
+                return cand
+        return None
+
+    sources: list[tuple[str, list[str]]] = [
+        ("build", build_error_lines),
+        ("run", run_error_lines),
+    ]
+    for src_kind, lines_list in sources:
+        for err_line in lines_list:
+            for pat in _FILE_LINE_PATTERNS:
+                m = pat.search(err_line)
+                if not m:
+                    continue
+                matched_path = _match_repo_path(m.group(1))
+                if not matched_path:
+                    continue
+                line_no = int(m.group(2))
+                key = (matched_path, line_no)
+                if key in seen:
+                    continue
+                seen.add(key)
+
+                repo_lines = file_map.get(matched_path, [])
+                if not repo_lines:
+                    continue
+                clamped = max(1, min(line_no, len(repo_lines)))
+                start_l = max(1, clamped - 3)
+                end_l = min(len(repo_lines), clamped + 3)
+                snippet_lines = [
+                    f"{ln}: {repo_lines[ln - 1]}" for ln in range(start_l, end_l + 1)
+                ]
+                contexts.append(
+                    BuildErrorContext(
+                        source=src_kind,
+                        path=matched_path,
+                        line_no=clamped,
+                        start_line=start_l,
+                        end_line=end_l,
+                        error_line=err_line,
+                        code_snippet="\n".join(snippet_lines),
+                    )
+                )
+                break
+
+    return contexts[:6]
 
 
 def _extract_code_signals(
@@ -350,7 +670,6 @@ def analyze_repository(
         code_hits,
     ) = _extract_code_signals(repo_name, file_map)
 
-    all_hits = git_hits + code_hits
     primary_lang = next(iter(languages.keys()), "Unknown")
 
     # Commit span & bulk commit ratio
@@ -366,6 +685,18 @@ def analyze_repository(
 
     bugfix_commits = [c for c in commits if _BUGFIX_MSG_RE.search(c.subject)]
 
+    # Real `git show --unified=3` diff extraction on bugfix & modification commits
+    diff_hunks, diff_hits = _extract_commit_diffs(
+        repo_name=repo_name,
+        repo_path=repo_path,
+        commits=commits,
+        bugfix_commits=bugfix_commits,
+        file_map=file_map,
+        symbols=symbols,
+    )
+
+    all_hits = git_hits + code_hits + diff_hits
+
     # File edit frequency hotspots (excluding README/lockfiles)
     file_touch_counts: Counter[str] = Counter()
     for c in commits:
@@ -374,10 +705,16 @@ def analyze_repository(
                 file_touch_counts[f] += 1
     hotspots = sorted(file_touch_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
 
-    # Build & run logs
+    # Build & run logs + exact error code contexts
     b_texts = vault.build_texts.get(repo_name, {})
     build_errors, _ = _extract_log_highlights(b_texts.get("build_log", ""))
     run_errors, run_summaries = _extract_log_highlights(b_texts.get("run_output", ""))
+    build_error_contexts = _extract_build_error_contexts(
+        repo_name=repo_name,
+        build_error_lines=build_errors,
+        run_error_lines=run_errors,
+        file_map=file_map,
+    )
 
     build_status = build_info.get("status", "unknown")
     build_exit = int(build_info.get("build_exit_code", -1))
@@ -454,4 +791,6 @@ def analyze_repository(
         run_summary_lines=run_summaries,
         injection_hits=all_hits,
         heuristics=heuristics,
+        diff_hunks=diff_hunks,
+        build_error_contexts=build_error_contexts,
     )
