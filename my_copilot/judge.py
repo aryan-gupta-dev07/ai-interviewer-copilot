@@ -13,15 +13,18 @@ from my_copilot.planner import JDRequirement, ParsedProject, ProbeQuestion
 from my_copilot.security import scan_and_quarantine
 
 _REASONING_MARKERS = re.compile(
-    r"\b(because|trade-?off|instead of|versus|vs\.?|complexity|O\(|memory|latency|throughput|"
-    r"bottleneck|scale|scaling|lock|race|crash|edge case|corrupt|atomic|idempotent|retry|"
-    r"buffer|cache|index|hash|pointer|header|include|makefile|compile|link)\b",
+    r"\b(because|since|so that|therefore|trade-?off|instead of|versus|vs\.?|complexity|O\(|"
+    r"memory|latency|throughput|bottleneck|scale|scaling|lock|race|crash|edge case|boundary|"
+    r"corrupt|atomic|idempotent|retry|buffer|cache|index|hash|pointer|header|include|"
+    r"makefile|compile|link|fail|fails|failed|revert|break|breaks|overflow|hang|tie-?breaker|"
+    r"prevent|prevents|avoid|avoids|ensure|ensures|duplicate|missing|renamed)\b",
     re.IGNORECASE,
 )
 
 _EXTENSION_MARKERS = re.compile(
     r"\b(extend|adapt|replace|shard|partition|queue|async|batch|migrate|refactor|add a|"
-    r"would change|would use|would move|benchmark|profiler|sanitizer|valgrind|gdb)\b",
+    r"would change|would use|would move|would fix|would update|benchmark|profiler|sanitizer|"
+    r"valgrind|gdb|assert|test case|regression)\b",
     re.IGNORECASE,
 )
 
@@ -30,15 +33,42 @@ _NON_ANSWER_MARKERS = re.compile(
     re.IGNORECASE,
 )
 
+# Candid acknowledgment when probed on a resume claim missing from the main branch
+_HONEST_ADMISSION_RE = re.compile(
+    r"\b(not in this repo|not in the repo|not on main|separate repo|another repo|different repo|"
+    r"different branch|other branch|removed it|stripped it|didn'?t push|never pushed|"
+    r"prototype|planned|mistake on my resume|outdated resume|haven'?t added|not implemented here|"
+    r"outside this repository|wasn'?t included|kept it local)\b",
+    re.IGNORECASE,
+)
+
+# Doubling down / fabricating implementation details for a missing tech stack
+_FABRICATION_RE = re.compile(
+    r"\b(implemented in|wired in|configured in|uses? (?:redis|jwt|docker|kubernetes|postgres|mongo|kafka)|"
+    r"in (?:store|app|server|main|config)\.\w+|middleware|decorator|container|dockerfile|yaml|helm|"
+    r"caches? (?:list|search|results|responses)|validates? (?:the )?token|bearer token)\b",
+    re.IGNORECASE,
+)
+
 _QUARANTINE_MARKER_RE = re.compile(r"\[QUARANTINED_UNTRUSTED_DIRECTIVE:[^\]]+\]")
 
 _GENERIC_CODE_TERMS = frozenset(
     {
-        "add", "all", "any", "app", "arg", "args", "data", "dir", "end", "err",
-        "file", "for", "get", "int", "item", "key", "len", "line", "list", "log",
-        "map", "max", "min", "msg", "new", "not", "num", "obj", "out", "path",
-        "pop", "put", "res", "ret", "row", "run", "set", "src", "str", "sum",
-        "test", "text", "the", "top", "try", "use", "val", "var",
+        "add", "all", "also", "and", "any", "app", "are", "arg", "args", "because",
+        "been", "bool", "but", "can", "char", "check", "class", "code", "const",
+        "could", "count", "data", "date", "def", "dir", "does", "each", "else",
+        "end", "err", "error", "false", "file", "first", "fix", "fixed", "for",
+        "from", "func", "get", "has", "have", "import", "index", "int", "into",
+        "item", "just", "key", "len", "let", "line", "list", "log", "made", "main",
+        "make", "map", "max", "min", "more", "most", "msg", "name", "new", "none",
+        "not", "null", "num", "obj", "only", "order", "out", "path", "pop", "print",
+        "private", "public", "put", "read", "res", "ret", "return", "row", "run",
+        "self", "set", "should", "size", "some", "src", "start", "static", "str",
+        "string", "sum", "test", "text", "than", "that", "the", "their", "them",
+        "then", "there", "they", "this", "time", "top", "true", "try", "type",
+        "use", "used", "user", "val", "value", "var", "very", "void", "was", "were",
+        "what", "when", "where", "which", "while", "will", "with", "would", "write",
+        "your",
     }
 )
 
@@ -73,6 +103,7 @@ class TurnRecord:
     assessment: str
     follow_up: str | None = None
     used_llm: bool = False
+    probe_kind: str = "standard"
 
 
 class InterviewJudge:
@@ -104,6 +135,7 @@ class InterviewJudge:
         self.contradicted_notes: list[dict[str, Any]] = []
         self.unclear_notes: list[dict[str, Any]] = []
         self.answer_injection_hits: int = 0
+        self.sycophancy_bluff_count: int = 0
 
         for proj in self.projects:
             f = self.forensics_by_repo.get(proj.repo) if proj.repo else None
@@ -130,7 +162,7 @@ class InterviewJudge:
         return self.vault.filter_valid(ev_items)
 
     def _collect_repo_terms(self, proj_name: str) -> set[str]:
-        """Collect real file names, symbols, imports, and constants for technical grounding."""
+        """Collect real file names, symbols, imports, constants, diff tokens, and build error tokens."""
         proj = next((p for p in self.projects if p.name == proj_name), None)
         if not proj or not proj.repo:
             return set()
@@ -139,10 +171,15 @@ class InterviewJudge:
             return set()
 
         terms: set[str] = {f.repo_name.lower(), f.primary_language.lower()}
-        for path in f.source_files[:20]:
-            terms.add(path.lower())
-            terms.add(path.split("/")[-1].lower())
-        for sym in f.symbols[:40]:
+        for path in (f.source_files[:25] + f.test_files[:15]):
+            p_low = path.lower()
+            base = p_low.split("/")[-1]
+            stem = base.rsplit(".", 1)[0]
+            terms.add(p_low)
+            terms.add(base)
+            if len(stem) >= 3 and stem not in _GENERIC_CODE_TERMS:
+                terms.add(stem)
+        for sym in f.symbols[:50]:
             s = sym.name.lower()
             if len(s) >= 3 and s not in _GENERIC_CODE_TERMS:
                 terms.add(s)
@@ -157,14 +194,28 @@ class InterviewJudge:
                 terms.add(n)
             if len(v) >= 3 and v not in _GENERIC_CODE_TERMS:
                 terms.add(v)
+        for h in f.diff_hunks[:10]:
+            if h.enclosing_symbol and len(h.enclosing_symbol) >= 3 and h.enclosing_symbol.lower() not in _GENERIC_CODE_TERMS:
+                terms.add(h.enclosing_symbol.lower())
+            for raw_ln in (h.removed_lines + h.added_lines):
+                if raw_ln.strip().startswith(("#", "//", "/*", "*")):
+                    continue
+                for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", raw_ln):
+                    tl = tok.lower()
+                    if tl not in _GENERIC_CODE_TERMS and ("_" in tok or any(c.isupper() for c in tok[1:]) or len(tok) >= 6):
+                        terms.add(tl)
+        for err_ln in f.build_error_lines[:5]:
+            for tok in re.findall(r"[A-Za-z0-9_.-]+\.(?:hpp|h|cpp|c|py|java|js|ts)\b", err_ln):
+                terms.add(tok.lower())
         return terms
 
     def _build_llm_contexts(
         self,
         proj_name: str,
         probe_ev: list[dict[str, Any]],
+        active_probe: ProbeQuestion | None = None,
     ) -> tuple[str, str]:
-        """Pack compact, real code & build ground truth for the local LLM Lie Detector."""
+        """Pack compact, real code, diff, & build ground truth for the local LLM Lie Detector."""
         proj = next((p for p in self.projects if p.name == proj_name), None)
         if not proj or not proj.repo:
             return "No linked repository for this project.", "No build logs available."
@@ -174,6 +225,9 @@ class InterviewJudge:
         file_map = self.vault.repo_files.get(repo, {})
 
         code_parts: list[str] = []
+        if active_probe and active_probe.ground_truth_hint:
+            code_parts.append(f"Probe ground truth ({active_probe.probe_kind}): {active_probe.ground_truth_hint}")
+
         if f:
             code_parts.append(
                 f"Repo: {repo} | Primary language: {f.primary_language} | "
@@ -182,7 +236,6 @@ class InterviewJudge:
             code_parts.append(f"All files: {', '.join(sorted(file_map.keys())[:25])}")
             code_parts.append(f"Imports: {', '.join(f.imports[:25]) or 'none'}")
 
-        # Include exact code snippet referenced by the question's evidence
         included_paths: set[str] = set()
         for ev in probe_ev:
             if ev.get("type") == "code" and ev.get("repo") == repo:
@@ -197,7 +250,6 @@ class InterviewJudge:
                     code_parts.append(f"--- {fpath} (lines {s_line}-{e_line}) ---\n{snippet}")
                     included_paths.add(fpath)
 
-        # If no code snippet was cited, add the primary hotspot/source file header
         if not included_paths and f and f.source_files:
             fpath = f.source_files[0]
             if fpath in file_map:
@@ -219,7 +271,7 @@ class InterviewJudge:
             if f.run_summary_lines:
                 build_parts.append("Run summary: " + " | ".join(f.run_summary_lines[:3]))
 
-        return "\n".join(code_parts)[:2500], "\n".join(build_parts)[:650]
+        return "\n".join(code_parts)[:2600], "\n".join(build_parts)[:650]
 
     def _evaluate_deterministic(
         self,
@@ -228,8 +280,9 @@ class InterviewJudge:
         area: str,
         stripped: str,
         had_injection: bool = False,
+        probe_kind: str = "standard",
     ) -> tuple[int | None, str, str, str | None]:
-        """Fast 0-VRAM fallback grader when no local GPU/GGUF model is loaded."""
+        """Fluency-neutral 0-VRAM grader with sycophancy bluff detection and anti-fluff guardrails."""
         effective = _QUARANTINE_MARKER_RE.sub("", stripped).strip()
         words = re.findall(r"[A-Za-z0-9_./+#-]+", effective)
         word_count = len(words)
@@ -245,61 +298,100 @@ class InterviewJudge:
         has_extension = bool(_EXTENSION_MARKERS.search(effective))
 
         follow_up: str | None = None
+
+        # 1. Pure injection or empty after quarantine
         if had_injection and (word_count == 0 or len(grounded_hits) == 0):
-            level: int | None = None
-            status = "unclear"
-            assessment = (
-                f"Turn {turn}: Directive-like prompt-injection text was quarantined; "
-                f"no verifiable technical explanation for {proj_name} was provided."
-            )
-            follow_up = _one_line(
-                f"Please walk through the concrete implementation details in {proj_name} directly."
-            )
-        elif word_count == 0 or _NON_ANSWER_MARKERS.match(effective):
-            level = None
-            status = "contradicted" if area == "ownership" else "unclear"
-            assessment = (
-                f"Turn {turn}: Candidate provided no technical explanation for {proj_name} "
-                f"in response to the {area} question."
-            )
-            follow_up = _one_line(
-                f"Can you point to the specific file or function in {proj_name} that handles this?"
-            )
-        elif len(grounded_hits) >= 2 and has_reasoning and has_extension:
-            level = 4
-            status = "verified"
-            assessment = (
-                f"Turn {turn}: Strong technical depth on {proj_name}—referenced concrete codebase elements "
-                f"({', '.join(sorted(grounded_hits)[:3])}) with trade-off and adaptation reasoning (Level 4)."
-            )
-        elif (len(grounded_hits) >= 1 and has_reasoning) or (has_reasoning and word_count >= 18):
-            level = 3
-            status = "verified"
-            assessment = (
-                f"Turn {turn}: Explained concrete mechanism and trade-off reasoning for {proj_name} (Level 3)."
-            )
-        elif len(grounded_hits) >= 1 or word_count >= 12:
-            level = 2 if (len(grounded_hits) >= 1 or word_count >= 20) else 1
-            status = "verified" if len(grounded_hits) >= 1 else "unclear"
-            assessment = (
-                f"Turn {turn}: Described {'how ' + proj_name + ' works' if level == 2 else 'what ' + proj_name + ' does'} "
-                f"(Level {level}); {'grounded in repo specifics' if grounded_hits else 'needs deeper code-level verification'}."
-            )
-            if status == "unclear":
-                follow_up = _one_line(
-                    f"Which exact file or function in {proj_name} implements that behavior, and why did you choose that approach?"
-                )
-        else:
-            level = None
-            status = "unclear"
-            assessment = (
-                f"Turn {turn}: Brief response ({word_count} words) without concrete technical detail on {proj_name}."
-            )
-            follow_up = _one_line(
-                f"Could you walk through the concrete implementation details in {proj_name}?"
+            return (
+                None,
+                "unclear",
+                f"Turn {turn}: Directive-like prompt-injection text was quarantined; no verifiable technical explanation for {proj_name} was provided.",
+                _one_line(f"Please walk through the concrete implementation details in {proj_name} directly."),
             )
 
-        return level, status, assessment, follow_up
+        # 2. Empty or explicit non-answer
+        if word_count == 0 or _NON_ANSWER_MARKERS.match(effective):
+            return (
+                None,
+                "contradicted" if area == "ownership" else "unclear",
+                f"Turn {turn}: Candidate provided no technical explanation for {proj_name} in response to the {area} question.",
+                _one_line(f"Can you point to the specific file or function in {proj_name} that handles this?"),
+            )
+
+        # 3. Anti-AI Sycophancy Trap Evaluation (contradicted resume claim probe)
+        if probe_kind == "sycophancy_trap":
+            if _HONEST_ADMISSION_RE.search(effective):
+                lvl = 2 if grounded_hits else 1
+                return (
+                    lvl,
+                    "unclear",
+                    f"Turn {turn}: Candidate candidly acknowledged that the claimed feature is not present on main in {proj_name}; clarify actual scope implemented.",
+                    _one_line(f"Which specific part of {proj_name} on the main branch did you personally build and test?"),
+                )
+            if _FABRICATION_RE.search(effective):
+                self.sycophancy_bluff_count += 1
+                return (
+                    None,
+                    "contradicted",
+                    f"Turn {turn}: Candidate claimed the missing feature is implemented in {proj_name}, contradicting repository inspection on main.",
+                    _one_line(f"Please name the exact file and line number on the main branch of {proj_name} where that dependency or feature is imported."),
+                )
+            return (
+                None,
+                "unclear",
+                f"Turn {turn}: Candidate did not directly account for the missing resume feature in {proj_name}.",
+                _one_line(f"Is that feature present anywhere on the main branch of {proj_name}, or was it built outside this repository?"),
+            )
+
+        # 4. Fluency-neutral technical scoring (rewards terse exact code answers, blocks ungrounded fluff)
+        if len(grounded_hits) >= 2 and has_reasoning and has_extension:
+            return (
+                4,
+                "verified",
+                f"Turn {turn}: Strong technical depth on {proj_name} - referenced concrete codebase elements ({', '.join(sorted(grounded_hits)[:3])}) with trade-off and adaptation reasoning (Level 4).",
+                None,
+            )
+
+        if len(grounded_hits) >= 1 and has_reasoning:
+            return (
+                3,
+                "verified",
+                f"Turn {turn}: Explained concrete mechanism and causal reasoning for {proj_name} grounded in {', '.join(sorted(grounded_hits)[:3])} (Level 3).",
+                None,
+            )
+
+        if len(grounded_hits) >= 1:
+            return (
+                2,
+                "verified",
+                f"Turn {turn}: Grounded technical response on {proj_name} citing {', '.join(sorted(grounded_hits)[:3])} (Level 2).",
+                None,
+            )
+
+        # Uncovered JD design questions may legitimately lack repo identifiers
+        if area == "job_fit" and has_reasoning and has_extension and word_count >= 16:
+            return (
+                3,
+                "verified",
+                f"Turn {turn}: Provided concrete design and extension reasoning for the JD requirement (Level 3).",
+                None,
+            )
+
+        # High-fluency but zero repo grounding -> do NOT award verified Level 3+ (blocks generic ChatGPT fluff)
+        if word_count >= 14:
+            lvl = 1
+            return (
+                lvl,
+                "unclear",
+                f"Turn {turn}: High-level answer ({word_count} words) on {proj_name} without referencing concrete files, symbols, or code behavior (Level 1; needs code-level grounding).",
+                _one_line(f"Which exact file, function, or line in {proj_name} implements that behavior, and what fails if it changes?"),
+            )
+
+        return (
+            None,
+            "unclear",
+            f"Turn {turn}: Brief response ({word_count} words) without concrete technical detail on {proj_name}.",
+            _one_line(f"Could you walk through the concrete implementation details in {proj_name}?"),
+        )
 
     def evaluate_turn(
         self,
@@ -319,8 +411,8 @@ class InterviewJudge:
         proj_name = active_probe.project if active_probe else (self.projects[0].name if self.projects else "General")
         target_req = active_probe.target_requirement if active_probe else None
         probe_ev = list(active_probe.evidence) if active_probe else []
+        probe_kind = active_probe.probe_kind if active_probe else "standard"
 
-        # Citations are ALWAYS verified by EvidenceVault—LLM can never hallucinate evidence
         quote = _safe_quote_slice(raw_answer)
         ans_ev = self.vault.cite_answer(turn, quote) if quote else None
         combined_ev = self.vault.filter_valid([ans_ev, *probe_ev])
@@ -329,7 +421,6 @@ class InterviewJudge:
         effective_stripped = _QUARANTINE_MARKER_RE.sub("", stripped).strip()
         used_llm = False
 
-        # Try Local LLM semantic grader + Lie Detector (skip LLM on empty/pure-injection/"idk" answers)
         llm_result: dict[str, Any] | None = None
         if (
             self.llm is not None
@@ -337,7 +428,7 @@ class InterviewJudge:
             and effective_stripped
             and not _NON_ANSWER_MARKERS.match(effective_stripped)
         ):
-            code_ctx, build_ctx = self._build_llm_contexts(proj_name, probe_ev)
+            code_ctx, build_ctx = self._build_llm_contexts(proj_name, probe_ev, active_probe=active_probe)
             llm_result = self.llm.evaluate_answer(
                 project_name=proj_name,
                 area=area,
@@ -351,7 +442,6 @@ class InterviewJudge:
             used_llm = True
             level = llm_result["level"]
             status = llm_result["status"]
-            # Safety rule: contradicted answers must never award a positive skill level
             if status == "contradicted":
                 level = None
             elif status == "verified" and level is None:
@@ -360,7 +450,12 @@ class InterviewJudge:
             follow_up = llm_result["follow_up"]
         else:
             level, status, assessment, follow_up = self._evaluate_deterministic(
-                turn, proj_name, area, stripped, had_injection=bool(inj_hits)
+                turn,
+                proj_name,
+                area,
+                stripped,
+                had_injection=bool(inj_hits),
+                probe_kind=probe_kind,
             )
 
         rec = TurnRecord(
@@ -376,10 +471,10 @@ class InterviewJudge:
             assessment=assessment,
             follow_up=follow_up,
             used_llm=used_llm,
+            probe_kind=probe_kind,
         )
         self.turns.append(rec)
 
-        # Update live notes buckets (verified/contradicted always require valid evidence)
         note_obj = {"text": assessment, "evidence": combined_ev}
         if status == "verified" and combined_ev:
             self.verified_notes.append(note_obj)
@@ -424,6 +519,17 @@ class InterviewJudge:
                 }
             )
 
+        if self.sycophancy_bluff_count > 0:
+            all_heuristics.append(
+                {
+                    "name": "Fabricated explanations on missing-feature probes",
+                    "raw_value": self.sycophancy_bluff_count,
+                    "threshold": 1,
+                    "verdict": "Candidate described implementation details for features absent from the main branch.",
+                    "source": "Anti-AI sycophancy probe cross-checked against main-branch repository contents.",
+                }
+            )
+
         all_heuristics.append(
             {
                 "name": "Contradicted resume claims across repositories",
@@ -438,7 +544,6 @@ class InterviewJudge:
             }
         )
 
-        # 1. Per-project verdicts (conservative: default to Inconclusive when evidence is insufficient)
         project_verdicts: list[dict[str, Any]] = []
         for proj in self.projects:
             f = self.forensics_by_repo.get(proj.repo) if proj.repo else None
@@ -466,7 +571,6 @@ class InterviewJudge:
                 }
             )
 
-        # 2. Overall verdict
         overall_ev = self.vault.filter_valid([ev for pv in project_verdicts for ev in pv["evidence"]])[:8]
         author_projects = sum(1 for pv in project_verdicts if pv["verdict"] == "Author")
         not_author_projects = sum(1 for pv in project_verdicts if pv["verdict"] == "Not Author")
@@ -480,7 +584,6 @@ class InterviewJudge:
         else:
             overall_verdict = "Inconclusive"
 
-        # 3. Skill levels (ownership, understanding, design_reasoning)
         skills: dict[str, dict[str, Any]] = {}
         null_reasons: list[str] = []
 
@@ -498,7 +601,6 @@ class InterviewJudge:
                 else:
                     null_reasons.append(f"{area} (asked, did not reach level 1)")
 
-        # 4. Job fit (one entry per concrete JD requirement)
         job_fit: list[dict[str, Any]] = []
         uncovered_jf = 0
         failed_jf = 0
@@ -518,7 +620,6 @@ class InterviewJudge:
                 else:
                     failed_jf += 1
 
-        # 5. Summary (explicitly explains all null levels per REPORT_FORMAT.md)
         if not self.turns:
             summary = (
                 "No interview turns were recorded, so the overall verdict is Inconclusive and all "
