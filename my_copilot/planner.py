@@ -1,4 +1,4 @@
-"""Deterministic resume/JD parser, project ranker, deep claim verifier, and Level 1-4 probe planner."""
+"""Deterministic resume/JD parser, project ranker, deep claim verifier, and Anti-AI Level 1-4 probe planner."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from my_copilot.evidence import EvidenceVault
-from my_copilot.forensics import RepoForensics
+from my_copilot.forensics import DiffHunk, RepoForensics
 
 _STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "for", "from", "has",
@@ -330,6 +330,8 @@ class ProbeQuestion:
     evidence: list[dict[str, Any]]
     target_requirement: str | None = None
     asked: bool = False
+    probe_kind: str = "standard"  # sycophancy_trap | git_diff_causal | test_mutation | build_failure | bulk_history | standard
+    ground_truth_hint: str = ""
 
 
 def extract_jd_requirements(jd_text: str, vault: EvidenceVault) -> list[JDRequirement]:
@@ -596,7 +598,6 @@ def _ordered_non_readme_paths(forensics: RepoForensics, repo_files_map: dict[str
         else:
             core_sources.append(p)
 
-    # Sort core sources by LOC descending (deterministic tie-break by path) so real modules beat tiny stubs
     core_sources.sort(key=lambda p: (-len(repo_files_map.get(p, [])), p))
     secondary_sources.sort()
 
@@ -608,6 +609,24 @@ def _ordered_non_readme_paths(forensics: RepoForensics, repo_files_map: dict[str
                 seen.add(p)
                 ordered.append(p)
     return ordered
+
+
+def _prioritize_paths_for_claim(ordered_paths: list[str], claim_text: str) -> list[str]:
+    """Boost files whose stem matches keywords in the claim (e.g., 'LRU' -> 'src/lru.cpp' before 'src/opt.cpp')."""
+    claim_kw = _keywords(claim_text)
+    if not claim_kw:
+        return ordered_paths
+
+    boosted: list[str] = []
+    rest: list[str] = []
+    for p in ordered_paths:
+        stem = p.rsplit("/", 1)[-1].rsplit(".", 1)[0].lower()
+        stem_tokens = set(re.split(r"[^a-z0-9]+", stem))
+        if stem_tokens & claim_kw:
+            boosted.append(p)
+        else:
+            rest.append(p)
+    return boosted + rest
 
 
 def _find_line_citation(
@@ -699,7 +718,10 @@ def _verify_claim_deterministic(
 
     repo = forensics.repo_name
     repo_files_map = vault.repo_files.get(repo, {})
-    ordered_paths = _ordered_non_readme_paths(forensics, repo_files_map)
+    ordered_paths = _prioritize_paths_for_claim(
+        _ordered_non_readme_paths(forensics, repo_files_map),
+        claim_text,
+    )
     claim_lower = claim_text.lower()
 
     def _pick_anchor_citation() -> dict[str, Any] | None:
@@ -747,7 +769,6 @@ def _verify_claim_deterministic(
                         "status": "contradicted",
                         "evidence": vault.filter_valid([resume_ev, build_ev]),
                     }
-        # If test count could not be verified from logs, check actual test files rather than mis-citing a router
         if forensics.test_files:
             t_path = forensics.test_files[0]
             t_lines = repo_files_map.get(t_path, [])
@@ -840,11 +861,12 @@ def _verify_claim_deterministic(
         if best_overlap >= 2 and (best_commit or best_hunk):
             sha = best_hunk.commit_sha if best_hunk else best_commit.sha  # type: ignore[union-attr]
             c_ev = vault.cite_commit(repo, sha)
-            extra_code = (
-                vault.cite_code(repo, best_hunk.path, best_hunk.new_start, best_hunk.new_end)
-                if best_hunk and best_hunk.exists_on_main
-                else None
-            )
+            extra_code = None
+            if best_hunk and best_hunk.exists_on_main and best_hunk.path in repo_files_map:
+                max_l = len(repo_files_map[best_hunk.path])
+                s_l = max(1, min(best_hunk.new_start, max_l))
+                e_l = max(s_l, min(best_hunk.new_end, max_l))
+                extra_code = vault.cite_code(repo, best_hunk.path, s_l, e_l)
             if c_ev:
                 return {
                     "claim": claim_text,
@@ -951,7 +973,6 @@ def _pick_key_file(forensics: RepoForensics, vault: EvidenceVault) -> str | None
     def _is_entrypoint(path: str) -> bool:
         return path.rsplit("/", 1)[-1].lower() in _ENTRYPOINT_FILENAMES
 
-    # 1. Hotspot implementation file (not trivial, not thin entrypoint, not header, not demo/scripts)
     for path, _ in forensics.hotspot_files:
         if (
             path in source_set
@@ -962,7 +983,6 @@ def _pick_key_file(forensics: RepoForensics, vault: EvidenceVault) -> str | None
         ):
             return path
 
-    # 2. Largest core implementation file
     core_sources = [
         p for p in forensics.source_files
         if p in repo_files
@@ -974,17 +994,14 @@ def _pick_key_file(forensics: RepoForensics, vault: EvidenceVault) -> str | None
     if core_sources:
         return min(core_sources, key=lambda p: (-len(repo_files.get(p, [])), p))
 
-    # 3. Any hotspot source file (including entrypoints/headers if no separate impl module exists)
     for path, _ in forensics.hotspot_files:
         if path in source_set and not _is_trivial(path):
             return path
 
-    # 4. Largest non-trivial source file
     non_trivial_sources = [p for p in forensics.source_files if p in repo_files and not _is_trivial(p)]
     if non_trivial_sources:
         return min(non_trivial_sources, key=lambda p: (-len(repo_files.get(p, [])), p))
 
-    # 5. Final fallbacks
     for path in forensics.source_files:
         if path in repo_files:
             return path
@@ -1005,6 +1022,38 @@ def _pick_key_symbol(forensics: RepoForensics, anchor_file: str | None) -> Any |
         return max(anchor_syms, key=lambda s: (s.end_line - s.start_line, -s.start_line))
 
     return max(non_test_syms, key=lambda s: (s.end_line - s.start_line, s.path))
+
+
+def _pick_meaningful_diff_line(lines: list[str]) -> str | None:
+    """Pick the most informative non-brace, non-comment code line from a git diff hunk."""
+    for raw in lines:
+        s = _one_line(raw)
+        if len(s) < 6:
+            continue
+        if s in {"{", "}", "};", "pass", "return", "return;", "break;", "continue;"}:
+            continue
+        if s.startswith(("#", "//", "/*", "*", "def ", "async def ", "class ", "function ", "export ")):
+            continue
+        return _shorten(s, 58)
+    return None
+
+
+def _pick_matching_test_file(
+    forensics: RepoForensics,
+    anchor_file: str | None,
+    vault: EvidenceVault,
+) -> str | None:
+    """Pick the test file most closely related to the anchor source file."""
+    repo_files = vault.repo_files.get(forensics.repo_name, {})
+    valid_tests = [t for t in forensics.test_files if t in repo_files and repo_files[t]]
+    if not valid_tests:
+        return None
+    if anchor_file:
+        stem = anchor_file.rsplit("/", 1)[-1].rsplit(".", 1)[0].lower()
+        for t in valid_tests:
+            if stem and stem in t.lower():
+                return t
+    return min(valid_tests, key=lambda p: (-len(repo_files.get(p, [])), p))
 
 
 def _build_project_statements(
@@ -1096,8 +1145,9 @@ def _compile_probes_for_project(
     jd_reqs: list[JDRequirement],
     vault: EvidenceVault,
     rank_bonus: int,
+    verified_claims: list[dict[str, Any]] | None = None,
 ) -> list[ProbeQuestion]:
-    """Generate targeted Level 1-4 anti-AI probes anchored to real code, diffs, commits, and build logs."""
+    """Generate targeted Level 1-4 anti-AI probes anchored to real code, diffs, commits, tests, and claims."""
     probes: list[ProbeQuestion] = []
     if forensics is None:
         ev = vault.filter_valid([vault.cite_resume(project.raw_claims[0])] if project.raw_claims else [])
@@ -1117,6 +1167,7 @@ def _compile_probes_for_project(
         return probes
 
     repo = forensics.repo_name
+    repo_files = vault.repo_files.get(repo, {})
     anchor_file = _pick_key_file(forensics, vault)
     anchor_ev = (
         vault.cite_code(repo, anchor_file, 1, 25)
@@ -1124,18 +1175,43 @@ def _compile_probes_for_project(
         else (vault.cite_commit(repo, forensics.commits[0].sha) if forensics.commits else None)
     )
 
+    # Probe 0 (Anti-AI Sycophancy Trap): Neutral verification of contradicted resume claims
+    contradicted_claims = [c for c in (verified_claims or []) if c.get("status") == "contradicted"]
+    for idx_c, cc in enumerate(contradicted_claims[:2]):
+        claim_snip = _shorten(str(cc.get("claim", "")), 95)
+        c_evs = vault.filter_valid(list(cc.get("evidence", [])) + [anchor_ev])
+        probes.append(
+            ProbeQuestion(
+                question=_one_line(
+                    f"Your resume notes `{claim_snip}` for {project.name}, which is not visible on the main branch of `{repo}` - where is that implemented, or was it kept outside this repository?"
+                ),
+                reason=_one_line(
+                    f"Neutral claim-contradiction probe for {project.name}: distinguishes honest explanation from fabricated details."
+                ),
+                area="ownership",
+                project=project.name,
+                level=3,
+                priority=(96 if idx_c == 0 else 77) + rank_bonus,
+                evidence=c_evs,
+                probe_kind="sycophancy_trap",
+                ground_truth_hint=f"Claim contradicted by main branch inspection of {repo}: {claim_snip}",
+            )
+        )
+
     # Probe A (High Priority Anti-AI): Build or Runtime failure probe
     if forensics.build_status != "success":
         err = forensics.build_error_lines[0] if forensics.build_error_lines else "compilation failure"
         err_code_ev = None
+        err_loc = ""
         if forensics.build_error_contexts:
             ctx = forensics.build_error_contexts[0]
             err_code_ev = vault.cite_code(repo, ctx.path, ctx.start_line, ctx.end_line)
+            err_loc = f" at `{ctx.path}:{ctx.line_no}`"
         ev = vault.filter_valid([vault.cite_build(repo, err) or vault.cite_build(repo), err_code_ev or anchor_ev])
         probes.append(
             ProbeQuestion(
                 question=_one_line(
-                    f"In {project.name}, the build fails with `{_shorten(err, 110)}` - what caused this error and how would you fix it?"
+                    f"In {project.name}, the build fails{err_loc} with `{_shorten(err, 100)}` - what caused this error and how would you fix it?"
                 ),
                 reason=_one_line(f"Build failed on main; genuine authors can diagnose their own build breakage in {repo}."),
                 area="ownership",
@@ -1143,6 +1219,8 @@ def _compile_probes_for_project(
                 level=2,
                 priority=98 + rank_bonus,
                 evidence=ev,
+                probe_kind="build_failure",
+                ground_truth_hint=f"Build failure in {repo}: {err}",
             )
         )
     elif forensics.run_exit_code is not None and forensics.run_exit_code != 0:
@@ -1159,58 +1237,72 @@ def _compile_probes_for_project(
                 level=2,
                 priority=95 + rank_bonus,
                 evidence=ev,
+                probe_kind="build_failure",
+                ground_truth_hint=f"Runtime exit {forensics.run_exit_code}: {err}",
             )
         )
 
-    # Probe B (Anti-AI Evolution Probe): Prefer real git diff hunk over bare commit message
+    # Probe B (Cursor-RAG Proof Git-Diff Causal Trap): Specific deleted vs. added code lines
     if forensics.diff_hunks:
-        h = forensics.diff_hunks[0]
-        sym_part = f" in `{h.enclosing_symbol}`" if h.enclosing_symbol else ""
-        ev = vault.filter_valid(
-            [
-                vault.cite_commit(repo, h.commit_sha),
-                vault.cite_code(repo, h.path, h.new_start, h.new_end) if h.exists_on_main else anchor_ev,
-            ]
-        )
+        h: DiffHunk = forensics.diff_hunks[0]
+        sym_ok = h.enclosing_symbol and not h.enclosing_symbol.endswith(("Error", "Exception"))
+        sym_part = f" in `{h.enclosing_symbol}`" if sym_ok else ""
+        code_ev = None
+        if h.exists_on_main and h.path in repo_files and repo_files[h.path]:
+            max_l = len(repo_files[h.path])
+            s_l = max(1, min(h.new_start, max_l))
+            e_l = max(s_l, min(h.new_end, max_l))
+            code_ev = vault.cite_code(repo, h.path, s_l, e_l)
+        ev = vault.filter_valid([vault.cite_commit(repo, h.commit_sha), code_ev or anchor_ev])
+
+        old_ln = _pick_meaningful_diff_line(h.removed_lines)
+        new_ln = _pick_meaningful_diff_line(h.added_lines)
+        if old_ln and new_ln and old_ln != new_ln:
+            q_text = (
+                f"In {project.name}, commit {h.commit_sha[:7]} replaced `{old_ln}` with `{new_ln}` "
+                f"in `{h.path}`{sym_part} - what exact failure happened with the old code, and what breaks if we revert it?"
+            )
+            gt_hint = f"Commit {h.commit_sha[:7]} ({h.commit_subject}): removed `{old_ln}` -> added `{new_ln}` in {h.path}:{h.new_start}"
+        else:
+            q_text = (
+                f"In {project.name}, commit {h.commit_sha[:7]} (`{_shorten(h.commit_subject, 65)}`) modified `{h.path}`{sym_part} "
+                f"around line {h.new_start} - what failed with the previous logic before you changed it?"
+            )
+            gt_hint = f"Commit {h.commit_sha[:7]} ({h.commit_subject}) in {h.path}:{h.new_start}"
+
         probes.append(
             ProbeQuestion(
-                question=_one_line(
-                    f"In {project.name}, commit {h.commit_sha[:7]} (`{_shorten(h.commit_subject, 70)}`) modified `{h.path}`{sym_part} around line {h.new_start} - what failed with the previous logic before you replaced it?"
+                question=_one_line(q_text),
+                reason=_one_line(
+                    f"Cursor-RAG proof git-diff causal probe on commit {h.commit_sha[:7]} ({h.path}:{h.new_start}) in {repo}."
                 ),
-                reason=_one_line(f"Git-diff causal ownership probe on commit {h.commit_sha[:7]} ({h.path}:{h.new_start}) in {repo}."),
                 area="ownership",
                 project=project.name,
                 level=3,
-                priority=90 + rank_bonus,
+                priority=92 + rank_bonus,
                 evidence=ev,
+                probe_kind="git_diff_causal",
+                ground_truth_hint=gt_hint,
             )
         )
-    elif forensics.bugfix_commits:
-        bc = forensics.bugfix_commits[0]
-        code_files = [
-            fp for fp in bc.files
-            if not fp.endswith(("__init__.py", ".gitignore", ".md", ".txt"))
-            and fp.rsplit("/", 1)[-1].lower() not in _NON_KEY_FILENAMES
-            and fp in vault.repo_files.get(repo, {})
-        ]
-        target_f = code_files[0] if code_files else (bc.files[0] if bc.files else anchor_file)
-        ev = vault.filter_valid(
-            [
-                vault.cite_commit(repo, bc.sha),
-                vault.cite_code(repo, target_f, 1, 25) if target_f else None,
-            ]
-        )
+    elif forensics.commits and forensics.bulk_commit_ratio >= 0.85:
+        c0 = forensics.commits[0]
+        ev = vault.filter_valid([vault.cite_commit(repo, c0.sha), anchor_ev])
         probes.append(
             ProbeQuestion(
                 question=_one_line(
-                    f"In {project.name}, commit {bc.sha[:7]} (`{_shorten(bc.subject, 80)}`) changed `{target_f or 'the codebase'}` - what bug or edge case broke before that change?"
+                    f"In {project.name}, nearly all code landed in commit {c0.sha[:7]} - in what order did you implement `{anchor_file or repo}`, and what specific bug did you hit before pushing it?"
                 ),
-                reason=_one_line(f"Commit-history ownership probe on bugfix commit {bc.sha[:7]} in {repo}."),
+                reason=_one_line(
+                    f"Fair ownership probe for single/bulk commit repo {repo} (ratio {forensics.bulk_commit_ratio})."
+                ),
                 area="ownership",
                 project=project.name,
                 level=3,
-                priority=90 + rank_bonus,
+                priority=91 + rank_bonus,
                 evidence=ev,
+                probe_kind="bulk_history",
+                ground_truth_hint=f"Bulk commit {c0.sha[:7]} (ratio {forensics.bulk_commit_ratio}) in {anchor_file or repo}",
             )
         )
     elif forensics.commits:
@@ -1262,7 +1354,34 @@ def _compile_probes_for_project(
             )
         )
 
-    # Probe D (Level 3 Design Reasoning / Anti-AI Magic Constant or Trade-off)
+    # Probe D1 (Anti-AI Test-Mutation Counterfactual Probe): Link core logic to test suite
+    matching_test = _pick_matching_test_file(forensics, key_sym.path if key_sym else anchor_file, vault)
+    if matching_test and (key_sym or anchor_file):
+        t_lines = repo_files.get(matching_test, [])
+        test_ev = vault.cite_code(repo, matching_test, 1, min(25, len(t_lines))) if t_lines else None
+        if key_sym:
+            target_desc = f"`{key_sym.name}` in `{key_sym.path}` (lines {key_sym.start_line}-{key_sym.end_line})"
+            code_ev = vault.cite_code(repo, key_sym.path, key_sym.start_line, key_sym.end_line)
+        else:
+            target_desc = f"`{anchor_file}`"
+            code_ev = anchor_ev
+        probes.append(
+            ProbeQuestion(
+                question=_one_line(
+                    f"In {project.name}, if we removed or bypassed the main guard/branch in {target_desc}, which scenario in `{matching_test}` would fail first and what exact symptom would you observe?"
+                ),
+                reason=_one_line(f"Level 4 test-mutation counterfactual probe linking {anchor_file or repo} to {matching_test}."),
+                area="design_reasoning",
+                project=project.name,
+                level=4,
+                priority=85 + rank_bonus,
+                evidence=vault.filter_valid([code_ev, test_ev]),
+                probe_kind="test_mutation",
+                ground_truth_hint=f"Mutation of {target_desc} observed via test file {matching_test}",
+            )
+        )
+
+    # Probe D2 (Level 3 Design Reasoning / Anti-AI Magic Constant or Trade-off)
     if forensics.magic_constants:
         mc = forensics.magic_constants[0]
         mc_ev = vault.filter_valid([vault.cite_code(repo, mc.path, max(1, mc.line_no - 3), mc.line_no + 3)])
@@ -1407,7 +1526,11 @@ def build_brief_and_plan(
             }
         )
 
-        all_probes.extend(_compile_probes_for_project(proj, f, jd_reqs, vault, rank_bonus))
+        all_probes.extend(
+            _compile_probes_for_project(
+                proj, f, jd_reqs, vault, rank_bonus, verified_claims=claims
+            )
+        )
 
     covered_reqs = {p.target_requirement for p in all_probes if p.target_requirement}
     top_proj_name = projects[0].name if projects else "your main project"
@@ -1444,7 +1567,7 @@ def build_brief_and_plan(
     plan = [
         {"area": "ownership", "focus": ownership_focus},
         {"area": "understanding", "focus": f"Trace core execution paths and key functions in {top_p} and secondary projects."},
-        {"area": "design_reasoning", "focus": "Probe concrete trade-offs, hardcoded constants, and 100x scaling failure modes."},
+        {"area": "design_reasoning", "focus": "Probe concrete trade-offs, test mutations, hardcoded constants, and 100x scaling failure modes."},
         {"area": "job_fit", "focus": f"Assess candidate depth across all {len(jd_reqs)} concrete job description requirements."},
     ]
 
