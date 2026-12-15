@@ -54,21 +54,29 @@ _QUARANTINE_MARKER_RE = re.compile(r"\[QUARANTINED_UNTRUSTED_DIRECTIVE:[^\]]+\]"
 
 _GENERIC_CODE_TERMS = frozenset(
     {
-        "add", "all", "also", "and", "any", "app", "are", "arg", "args", "because",
-        "been", "bool", "but", "can", "char", "check", "class", "code", "const",
-        "could", "count", "data", "date", "def", "dir", "does", "each", "else",
-        "end", "err", "error", "false", "file", "first", "fix", "fixed", "for",
-        "from", "func", "get", "has", "have", "import", "index", "int", "into",
-        "item", "just", "key", "len", "let", "line", "list", "log", "made", "main",
-        "make", "map", "max", "min", "more", "most", "msg", "name", "new", "none",
-        "not", "null", "num", "obj", "only", "order", "out", "path", "pop", "print",
-        "private", "public", "put", "read", "res", "ret", "return", "row", "run",
-        "self", "set", "should", "size", "some", "src", "start", "static", "str",
-        "string", "sum", "test", "text", "than", "that", "the", "their", "them",
-        "then", "there", "they", "this", "time", "top", "true", "try", "type",
-        "use", "used", "user", "val", "value", "var", "very", "void", "was", "were",
-        "what", "when", "where", "which", "while", "will", "with", "would", "write",
-        "your",
+        "add", "all", "also", "and", "answer", "any", "app", "are", "arg", "args",
+        "because", "been", "bool", "branch", "build", "but", "can", "candidate",
+        "change", "changes", "char", "check", "checks", "class", "client", "code",
+        "commit", "common", "config", "const", "could", "count", "create", "data",
+        "date", "def", "default", "delete", "detail", "details", "dir", "does",
+        "each", "else", "end", "err", "error", "example", "explain", "false",
+        "feature", "file", "first", "fix", "fixed", "for", "format", "from",
+        "func", "function", "get", "handle", "has", "have", "helper", "import",
+        "index", "input", "int", "into", "item", "just", "key", "len", "let",
+        "line", "list", "log", "made", "main", "make", "map", "max", "method",
+        "min", "module", "more", "most", "msg", "name", "new", "none", "not",
+        "null", "num", "number", "obj", "only", "option", "options", "order",
+        "out", "output", "parse", "path", "placeholder", "pop", "print", "private",
+        "problem", "process", "project", "public", "put", "question", "read",
+        "reason", "remove", "replace", "report", "request", "res", "response",
+        "result", "results", "ret", "return", "row", "run", "said", "sample",
+        "script", "self", "server", "set", "should", "simple", "single", "size",
+        "some", "src", "start", "static", "status", "str", "string", "sum",
+        "summary", "system", "test", "text", "than", "that", "the", "their",
+        "them", "then", "there", "they", "this", "time", "top", "true", "try",
+        "type", "update", "use", "used", "user", "val", "value", "var", "version",
+        "very", "void", "was", "were", "what", "when", "where", "which", "while",
+        "will", "with", "would", "write", "your",
     }
 )
 
@@ -574,12 +582,23 @@ class InterviewJudge:
         overall_ev = self.vault.filter_valid([ev for pv in project_verdicts for ev in pv["evidence"]])[:8]
         author_projects = sum(1 for pv in project_verdicts if pv["verdict"] == "Author")
         not_author_projects = sum(1 for pv in project_verdicts if pv["verdict"] == "Not Author")
+        core_verified = any(
+            t.status == "verified" and t.area in ("ownership", "understanding")
+            for t in self.turns
+        )
+        top_proj_author = bool(project_verdicts and project_verdicts[0]["verdict"] == "Author")
 
         if not self.turns:
             overall_verdict = "Inconclusive"
         elif not_author_projects >= 1 and author_projects == 0 and overall_ev:
             overall_verdict = "Not Author"
-        elif author_projects >= 1 and not_author_projects == 0 and overall_ev:
+        elif (
+            author_projects >= 1
+            and not_author_projects == 0
+            and overall_ev
+            and core_verified
+            and (self.contradicted_claim_count < 2 or top_proj_author)
+        ):
             overall_verdict = "Author"
         else:
             overall_verdict = "Inconclusive"
