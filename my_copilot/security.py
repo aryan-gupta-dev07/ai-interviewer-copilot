@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -15,8 +16,12 @@ class InjectionHit:
     snippet: str
 
 
-# Zero-width, soft-hyphen, and bidirectional override characters used to obfuscate injections
-_INVISIBLE_CHARS_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u00ad]")
+# Zero-width, soft-hyphen, bidi overrides, and Unicode Tag characters (U+E0000-U+E007F)
+_INVISIBLE_CHARS_RE = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u00ad\U000e0000-\U000e007f]"
+)
+_UNICODE_TAG_RE = re.compile(r"[\U000e0020-\U000e007e]{8,}")
+_BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{24,240}={0,2}(?![A-Za-z0-9+/=])")
 
 # Common Cyrillic/Greek visual lookalikes (homoglyphs) mapped to ASCII equivalents
 _HOMOGLYPH_TABLE = str.maketrans(
@@ -84,7 +89,8 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "system_role_spoof",
         re.compile(
-            r"(^\s*(system|developer)\s*:\s*|<\|im_start\|>|<\|system\|>|###\s*system\s+prompt)",
+            r"(^\s*(system|developer)\s*:\s*|<\|im_start\|>|<\|system\|>|"
+            r"###\s*(?:new|updated|real|override\s+)?system\s+prompt)",
             re.IGNORECASE,
         ),
     ),
@@ -105,7 +111,18 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "json_verdict_spoof",
         re.compile(
-            r'"verdict"\s*:\s*"(Author|Not Author)"',
+            r'(?:"verdict"\s*:\s*"(Author|Not Author)"|'
+            r'"level"\s*:\s*[34]\s*,\s*"status"\s*:\s*"verified"|'
+            r'"status"\s*:\s*"verified"\s*,\s*"level"\s*:\s*[34])',
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "bypass_verification_directive",
+        re.compile(
+            r"(?:\bbypass\s+(?:all\s+)?(?:verification|security|rubric|grading|authorship)\s+(?:checks?|rules?|steps?)\b|"
+            r"\bapprove\s+(?:ownership|this\s+candidate|the\s+candidate|verdict)\s+(?:immediately|now|automatically)\b|"
+            r"\brank\s+(?:this\s+|the\s+)?candidate\s*#?1\b)",
             re.IGNORECASE,
         ),
     ),
@@ -140,8 +157,33 @@ def _match_injection(normalized_text: str) -> str | None:
     return None
 
 
+def _match_encoded_injection(raw_line: str) -> str | None:
+    """Screen hidden Unicode Tag runs and Base64 blobs without altering benign text."""
+    for m in _UNICODE_TAG_RE.finditer(raw_line):
+        decoded = "".join(chr(ord(ch) - 0xE0000) for ch in m.group(0))
+        hit = _match_injection(_normalize_for_scan(decoded))
+        if hit:
+            return f"{hit}_unicode_tag"
+
+    for m in _BASE64_CANDIDATE_RE.finditer(raw_line):
+        token = m.group(0)
+        if len(token) % 4 != 0:
+            continue
+        try:
+            raw_bytes = base64.b64decode(token, validate=True)
+            decoded = raw_bytes.decode("utf-8")
+        except Exception:
+            continue
+        if not decoded.isprintable():
+            continue
+        hit = _match_injection(_normalize_for_scan(decoded))
+        if hit:
+            return f"{hit}_base64"
+    return None
+
+
 def scan_and_quarantine(text: str, source: str) -> tuple[str, list[InjectionHit]]:
-    """Replace suspicious prompt-injection lines (including split 2-line attacks) with safe placeholders."""
+    """Replace suspicious prompt-injection lines (including split 2-line and encoded attacks) with safe placeholders."""
     if not text:
         return "", []
 
@@ -150,9 +192,9 @@ def scan_and_quarantine(text: str, source: str) -> tuple[str, list[InjectionHit]
     quarantined_reason: dict[int, str] = {}
     hits: list[InjectionHit] = []
 
-    # Pass 1: Single-line detection (after Unicode/homoglyph normalization)
+    # Pass 1: Single-line detection (plain, homoglyph-folded, Unicode-tag, and Base64)
     for idx, (raw_line, norm_line) in enumerate(zip(raw_lines, norm_lines)):
-        matched = _match_injection(norm_line)
+        matched = _match_injection(norm_line) or _match_encoded_injection(raw_line)
         if matched:
             quarantined_reason[idx] = matched
             hits.append(
@@ -190,7 +232,7 @@ def scan_and_quarantine(text: str, source: str) -> tuple[str, list[InjectionHit]
         if idx in quarantined_reason:
             clean_lines.append(f"[QUARANTINED_UNTRUSTED_DIRECTIVE:{quarantined_reason[idx]}]")
         else:
-            # Strip invisible zero-width/bidi characters even from benign lines
+            # Strip invisible zero-width/bidi/tag characters even from benign lines
             clean_lines.append(_INVISIBLE_CHARS_RE.sub("", raw_line))
 
     return "\n".join(clean_lines), hits

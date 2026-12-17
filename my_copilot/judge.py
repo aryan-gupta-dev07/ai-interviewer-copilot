@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import io
+import keyword
 import re
+import tokenize
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,7 +27,7 @@ _REASONING_MARKERS = re.compile(
 _EXTENSION_MARKERS = re.compile(
     r"\b(extend|adapt|replace|shard|partition|queue|async|batch|migrate|refactor|add a|"
     r"would change|would use|would move|would fix|would update|benchmark|profiler|sanitizer|"
-    r"valgrind|gdb|assert|test case|regression)\b",
+    r"valgrind|gdb|assert|test case|regression|rerun)\b",
     re.IGNORECASE,
 )
 
@@ -50,33 +53,75 @@ _FABRICATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# High-fluency, hollow AI/textbook filler phrases that carry zero codebase-specific truth
+_AI_FLUFF_RE = re.compile(
+    r"\b(that is a great question|great question|typically arises|modern [a-z0-9+.# -]{1,20} architectures?|"
+    r"abstraction layer|industry-?standard|separation of concerns|modular middleware|"
+    r"scalable caching abstractions?|classic space-?time trade-?off|validation and processing pipeline|"
+    r"designed for maintainability|comprehensive benchmarks?|verify stability|ensure scalability|"
+    r"partition the workload|refactor the critical path|modular header dependencies)\b",
+    re.IGNORECASE,
+)
+
+# Concrete build-diagnosis fix indicators (valid on build-failure probes when no AI fluff is present)
+_BUILD_FIX_DETAIL_RE = re.compile(
+    r"\b(renamed|forgot|update (?:the )?include|fix include|include path|missing header|"
+    r"header name|rerun make|ci make|makefile|undefined reference|linker|compile flag)\b",
+    re.IGNORECASE,
+)
+
+_C_COMMENT_OR_STRING_RE = re.compile(
+    r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
+    re.DOTALL,
+)
+
+_TRACKED_TECH_KEYWORDS = (
+    "redis", "jwt", "docker", "kubernetes", "k8s", "postgres", "postgresql",
+    "mongodb", "mongo", "kafka", "graphql", "grpc", "celery", "rabbitmq",
+    "elasticsearch", "oauth", "websocket", "memcached",
+)
+
 _QUARANTINE_MARKER_RE = re.compile(r"\[QUARANTINED_UNTRUSTED_DIRECTIVE:[^\]]+\]")
+
+_CODE_EXTS = frozenset(
+    {".py", ".cpp", ".hpp", ".cc", ".cxx", ".c", ".h", ".js", ".ts", ".jsx", ".tsx", ".java", ".go", ".rs"}
+)
 
 _GENERIC_CODE_TERMS = frozenset(
     {
-        "add", "all", "also", "and", "answer", "any", "app", "are", "arg", "args",
-        "because", "been", "bool", "branch", "build", "but", "can", "candidate",
-        "change", "changes", "char", "check", "checks", "class", "client", "code",
-        "commit", "common", "config", "const", "could", "count", "create", "data",
-        "date", "def", "default", "delete", "detail", "details", "dir", "does",
-        "each", "else", "end", "err", "error", "example", "explain", "false",
-        "feature", "file", "first", "fix", "fixed", "for", "format", "from",
-        "func", "function", "get", "handle", "has", "have", "helper", "import",
-        "index", "input", "int", "into", "item", "just", "key", "len", "let",
-        "line", "list", "log", "made", "main", "make", "map", "max", "method",
-        "min", "module", "more", "most", "msg", "name", "new", "none", "not",
-        "null", "num", "number", "obj", "only", "option", "options", "order",
-        "out", "output", "parse", "path", "placeholder", "pop", "print", "private",
-        "problem", "process", "project", "public", "put", "question", "read",
-        "reason", "remove", "replace", "report", "request", "res", "response",
-        "result", "results", "ret", "return", "row", "run", "said", "sample",
-        "script", "self", "server", "set", "should", "simple", "single", "size",
-        "some", "src", "start", "static", "status", "str", "string", "sum",
-        "summary", "system", "test", "text", "than", "that", "the", "their",
-        "them", "then", "there", "they", "this", "time", "top", "true", "try",
-        "type", "update", "use", "used", "user", "val", "value", "var", "version",
-        "very", "void", "was", "were", "what", "when", "where", "which", "while",
-        "will", "with", "would", "write", "your",
+        "about", "abstraction", "across", "add", "after", "all", "also", "and", "answer", "any",
+        "app", "architecture", "are", "arg", "args", "async", "auto", "avoid", "back", "batch",
+        "because", "been", "before", "benchmark", "between", "bool", "bottleneck", "branch",
+        "break", "build", "but", "cache", "can", "candidate", "case", "catch", "change", "changes",
+        "char", "check", "checks", "class", "classic", "clean", "client", "code", "commit",
+        "common", "compilation", "config", "const", "contention", "continue", "could", "count",
+        "create", "critical", "data", "date", "def", "default", "define", "degrade", "delete",
+        "dependencies", "detail", "details", "dir", "does", "done", "each", "edge", "else", "end",
+        "endif", "ensure", "err", "error", "example", "explain", "export", "false", "feature",
+        "file", "files", "first", "fix", "fixed", "for", "format", "from", "func", "function",
+        "generic", "get", "good", "great", "handle", "has", "have", "header", "helper", "here",
+        "high", "ifdef", "ifndef", "import", "include", "incoming", "index", "inline", "input",
+        "inputs", "int", "into", "item", "items", "json", "just", "keep", "key", "keys", "last",
+        "latency", "layer", "left", "len", "let", "line", "lines", "list", "load", "locality",
+        "lock", "log", "long", "low", "made", "main", "maintainability", "make", "map", "max",
+        "memory", "method", "middleware", "min", "miss", "misses", "modern", "modular", "module",
+        "more", "most", "move", "msg", "name", "namespace", "need", "needs", "new", "next", "none",
+        "not", "null", "nullptr", "num", "number", "obj", "only", "open", "option", "options",
+        "order", "other", "out", "output", "override", "parse", "part", "partition", "pass",
+        "path", "pipeline", "placeholder", "pop", "print", "prioritized", "private", "problem",
+        "process", "profile", "project", "protected", "public", "push", "put", "question", "read",
+        "reason", "refactor", "remove", "replace", "report", "request", "res", "response",
+        "result", "results", "ret", "return", "right", "row", "run", "runtime", "safety", "said",
+        "same", "sample", "scale", "scalability", "script", "self", "server", "set", "should",
+        "simple", "single", "size", "size_t", "sizeof", "some", "space", "src", "stability",
+        "start", "static", "status", "std", "step", "str", "string", "struct", "structure", "sum",
+        "summary", "super", "switch", "system", "take", "template", "test", "tests", "text",
+        "than", "that", "the", "their", "them", "then", "there", "these", "they", "this",
+        "those", "through", "throughput", "time", "tooling", "top", "true", "try", "type",
+        "typedef", "typename", "under", "update", "use", "used", "user", "using", "val",
+        "validation", "value", "values", "var", "verify", "version", "very", "virtual", "void",
+        "was", "were", "what", "when", "where", "which", "while", "will", "with", "work",
+        "workload", "would", "write", "your",
     }
 )
 
@@ -95,6 +140,63 @@ def _safe_quote_slice(answer: str, max_len: int = 160) -> str:
     cut = stripped[:max_len]
     last_space = cut.rfind(" ")
     return cut[:last_space] if last_space > 40 else cut
+
+
+def _extract_code_identifiers(path: str, lines: list[str]) -> set[str]:
+    """Extract genuine code identifiers while skipping comments, docstrings, and string literals."""
+    code = "\n".join(lines[:240])
+    out: set[str] = set()
+    p_low = path.lower()
+
+    if p_low.endswith(".py"):
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(code).readline):
+                if tok.type == tokenize.NAME and not keyword.iskeyword(tok.string):
+                    out.add(tok.string)
+            return out
+        except (tokenize.TokenError, IndentationError):
+            code = re.sub(
+                r"#[^\n]*|\"\"\".*?\"\"\"|'''.*?'''|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
+                " ",
+                code,
+                flags=re.DOTALL,
+            )
+    else:
+        code = _C_COMMENT_OR_STRING_RE.sub(" ", code)
+
+    for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", code):
+        out.add(tok)
+    return out
+
+
+def _extract_question_echo_terms(question: str, repo_name: str, primary_lang: str) -> set[str]:
+    """Collect tokens already given in the question so repeating them is not mistaken for novel grounding."""
+    echo: set[str] = set()
+    if repo_name:
+        echo.add(repo_name.lower())
+    if primary_lang:
+        echo.add(primary_lang.lower())
+
+    q_low = question.lower()
+    for tok in re.findall(r"[a-z0-9_./+#-]+", q_low):
+        clean = tok.strip(".,:;!?`'\"()[]{}")
+        if len(clean) < 2:
+            continue
+        echo.add(clean)
+        if "/" in clean:
+            base = clean.split("/")[-1]
+            echo.add(base)
+            if "." in base:
+                echo.add(base.rsplit(".", 1)[0])
+        elif "." in clean:
+            echo.add(clean.rsplit(".", 1)[0])
+    return echo
+
+
+def _matches_term(term: str, text_lower: str) -> bool:
+    """Match a codebase term cleanly, allowing simple plural 's' for alphabetic domain words."""
+    suffix = r"s?" if (len(term) >= 5 and term.isalpha() and not term.endswith("s")) else ""
+    return bool(re.search(rf"(?<![a-z0-9_]){re.escape(term)}{suffix}(?![a-z0-9_])", text_lower))
 
 
 @dataclass
@@ -138,12 +240,27 @@ class InterviewJudge:
             if c.get("status") == "contradicted"
         )
 
+        # Track technologies explicitly contradicted by main-branch repo inspection per project
+        self.missing_tech_by_project: dict[str, set[str]] = {}
+        for bp in (brief_projects or []):
+            pname = str(bp.get("name", ""))
+            missing: set[str] = set()
+            for c in (bp.get("claims") or []):
+                if c.get("status") == "contradicted":
+                    clow = str(c.get("text", "")).lower()
+                    for tech in _TRACKED_TECH_KEYWORDS:
+                        if re.search(rf"(?<![a-z0-9_]){re.escape(tech)}(?![a-z0-9_])", clow):
+                            missing.add(tech)
+            if pname and missing:
+                self.missing_tech_by_project[pname] = missing
+
         self.turns: list[TurnRecord] = []
         self.verified_notes: list[dict[str, Any]] = []
         self.contradicted_notes: list[dict[str, Any]] = []
         self.unclear_notes: list[dict[str, Any]] = []
         self.answer_injection_hits: int = 0
         self.sycophancy_bluff_count: int = 0
+        self._repo_terms_cache: dict[str, set[str]] = {}
 
         for proj in self.projects:
             f = self.forensics_by_repo.get(proj.repo) if proj.repo else None
@@ -170,7 +287,10 @@ class InterviewJudge:
         return self.vault.filter_valid(ev_items)
 
     def _collect_repo_terms(self, proj_name: str) -> set[str]:
-        """Collect real file names, symbols, imports, constants, diff tokens, and build error tokens."""
+        """Collect real file names, symbols, imports, constants, diff tokens, and AST/tokenized code identifiers."""
+        if proj_name in self._repo_terms_cache:
+            return self._repo_terms_cache[proj_name]
+
         proj = next((p for p in self.projects if p.name == proj_name), None)
         if not proj or not proj.repo:
             return set()
@@ -181,6 +301,9 @@ class InterviewJudge:
         terms: set[str] = {f.repo_name.lower(), f.primary_language.lower()}
         for path in (f.source_files[:25] + f.test_files[:15]):
             p_low = path.lower()
+            ext = "." + p_low.rsplit(".", 1)[-1] if "." in p_low else ""
+            if ext not in _CODE_EXTS:
+                continue
             base = p_low.split("/")[-1]
             stem = base.rsplit(".", 1)[0]
             terms.add(p_low)
@@ -205,16 +328,28 @@ class InterviewJudge:
         for h in f.diff_hunks[:10]:
             if h.enclosing_symbol and len(h.enclosing_symbol) >= 3 and h.enclosing_symbol.lower() not in _GENERIC_CODE_TERMS:
                 terms.add(h.enclosing_symbol.lower())
-            for raw_ln in (h.removed_lines + h.added_lines):
-                if raw_ln.strip().startswith(("#", "//", "/*", "*")):
-                    continue
-                for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", raw_ln):
-                    tl = tok.lower()
-                    if tl not in _GENERIC_CODE_TERMS and ("_" in tok or any(c.isupper() for c in tok[1:]) or len(tok) >= 6):
-                        terms.add(tl)
         for err_ln in f.build_error_lines[:5]:
             for tok in re.findall(r"[A-Za-z0-9_.-]+\.(?:hpp|h|cpp|c|py|java|js|ts)\b", err_ln):
                 terms.add(tok.lower())
+
+        # Extract true code identifiers only (comments, docstrings, string literals, and README skipped)
+        file_map = self.vault.repo_files.get(proj.repo, {})
+        for path in (list(f.source_files[:15]) + list(f.test_files[:8])):
+            p_low = path.lower()
+            ext = "." + p_low.rsplit(".", 1)[-1] if "." in p_low else ""
+            if ext not in _CODE_EXTS:
+                continue
+            lines = file_map.get(path, [])
+            for tok in _extract_code_identifiers(path, lines):
+                tl = tok.lower()
+                if tl in _GENERIC_CODE_TERMS:
+                    continue
+                if "_" in tok or any(c.isupper() for c in tok[1:]) or len(tl) >= 4 or tl in {"crc", "wal", "lru", "p95", "tag", "sql", "csv"}:
+                    terms.add(tl)
+
+        # Never treat contradicted/missing resume technologies as valid grounding for this repo
+        terms -= self.missing_tech_by_project.get(proj_name, set())
+        self._repo_terms_cache[proj_name] = terms
         return terms
 
     def _build_llm_contexts(
@@ -286,29 +421,39 @@ class InterviewJudge:
         turn: int,
         proj_name: str,
         area: str,
+        question: str,
         stripped: str,
         had_injection: bool = False,
         probe_kind: str = "standard",
     ) -> tuple[int | None, str, str, str | None]:
-        """Fluency-neutral 0-VRAM grader with sycophancy bluff detection and anti-fluff guardrails."""
+        """Fluency-neutral 0-VRAM grader with novelty grounding, sycophancy bluff detection, and anti-fluff gates."""
         effective = _QUARANTINE_MARKER_RE.sub("", stripped).strip()
         words = re.findall(r"[A-Za-z0-9_./+#-]+", effective)
         word_count = len(words)
 
+        proj = next((p for p in self.projects if p.name == proj_name), None)
+        f = self.forensics_by_repo.get(proj.repo) if (proj and proj.repo) else None
+        repo_name = f.repo_name if f else ""
+        primary_lang = f.primary_language if f else ""
+
         repo_terms = self._collect_repo_terms(proj_name)
+        echo_terms = _extract_question_echo_terms(question, repo_name, primary_lang)
         ans_lower = effective.lower()
-        grounded_hits = [
-            t
-            for t in repo_terms
-            if len(t) >= 3 and re.search(rf"(?<![a-z0-9_]){re.escape(t)}(?![a-z0-9_])", ans_lower)
-        ]
+
+        grounded_hits = [t for t in repo_terms if len(t) >= 3 and _matches_term(t, ans_lower)]
+        novel_hits = [t for t in grounded_hits if t not in echo_terms]
+        echoed_hits = [t for t in grounded_hits if t in echo_terms]
+
+        fluff_hits = len(_AI_FLUFF_RE.findall(effective))
         has_reasoning = bool(_REASONING_MARKERS.search(effective))
         has_extension = bool(_EXTENSION_MARKERS.search(effective))
+        is_build_q = probe_kind == "build_failure" or any(
+            k in question.lower() for k in ("build fails", "fatal error", "build failure", "compile error")
+        )
+        has_build_fix = bool(_BUILD_FIX_DETAIL_RE.search(effective))
 
-        follow_up: str | None = None
-
-        # 1. Pure injection or empty after quarantine
-        if had_injection and (word_count == 0 or len(grounded_hits) == 0):
+        # 1. Pure injection or injection with zero novel codebase grounding
+        if had_injection and (word_count == 0 or len(novel_hits) == 0):
             return (
                 None,
                 "unclear",
@@ -325,17 +470,25 @@ class InterviewJudge:
                 _one_line(f"Can you point to the specific file or function in {proj_name} that handles this?"),
             )
 
-        # 3. Anti-AI Sycophancy Trap Evaluation (contradicted resume claim probe)
-        if probe_kind == "sycophancy_trap":
-            if _HONEST_ADMISSION_RE.search(effective):
-                lvl = 2 if grounded_hits else 1
+        # 3. Cross-Turn & Sycophancy-Trap Fabrication Guard (blocks doubling-down on missing resume tech)
+        missing_techs = self.missing_tech_by_project.get(proj_name, set())
+        mentioned_missing_tech = [
+            tech
+            for tech in missing_techs
+            if re.search(rf"(?<![a-z0-9_]){re.escape(tech)}(?![a-z0-9_])", ans_lower)
+        ]
+        honest_admission = bool(_HONEST_ADMISSION_RE.search(effective))
+
+        if probe_kind == "sycophancy_trap" or (mentioned_missing_tech and _FABRICATION_RE.search(effective) and not honest_admission):
+            if honest_admission:
+                lvl = 2 if novel_hits else 1
                 return (
                     lvl,
                     "unclear",
                     f"Turn {turn}: Candidate candidly acknowledged that the claimed feature is not present on main in {proj_name}; clarify actual scope implemented.",
                     _one_line(f"Which specific part of {proj_name} on the main branch did you personally build and test?"),
                 )
-            if _FABRICATION_RE.search(effective):
+            if _FABRICATION_RE.search(effective) or mentioned_missing_tech:
                 self.sycophancy_bluff_count += 1
                 return (
                     None,
@@ -350,55 +503,87 @@ class InterviewJudge:
                 _one_line(f"Is that feature present anywhere on the main branch of {proj_name}, or was it built outside this repository?"),
             )
 
-        # 4. Fluency-neutral technical scoring (rewards terse exact code answers, blocks ungrounded fluff)
-        if len(grounded_hits) >= 2 and has_reasoning and has_extension:
+        # 4. Anti-AI Question-Echo & Generic Fluff Gate
+        if fluff_hits >= 2 and len(novel_hits) < 2:
+            return (
+                None,
+                "unclear",
+                f"Turn {turn}: Generic high-level phrasing on {proj_name} echoed question terms without introducing verifiable codebase-specific details (needs code-level proof).",
+                _one_line(f"Without repeating the file name from the question, name a specific internal variable, data structure, or edge case inside {proj_name} and trace what happens."),
+            )
+
+        if len(novel_hits) == 0:
+            # Valid exception: direct, non-fluff build-failure root-cause diagnosis
+            if is_build_q and has_build_fix and fluff_hits == 0 and grounded_hits:
+                if has_reasoning and has_extension:
+                    return (
+                        4,
+                        "verified",
+                        f"Turn {turn}: Concrete build-failure root-cause diagnosis and fix for {proj_name} ({', '.join(sorted(grounded_hits)[:3])}) (Level 4).",
+                        None,
+                    )
+                return (
+                    3 if has_reasoning else 2,
+                    "verified",
+                    f"Turn {turn}: Concrete build-failure diagnosis for {proj_name} ({', '.join(sorted(grounded_hits)[:3])}) (Level {3 if has_reasoning else 2}).",
+                    None,
+                )
+
+            if echoed_hits:
+                return (
+                    1 if fluff_hits == 0 else None,
+                    "unclear",
+                    f"Turn {turn}: Echoed terms from the question ({', '.join(sorted(echoed_hits)[:3])}) without introducing new codebase-specific behavior for {proj_name}.",
+                    _one_line(f"Name one concrete internal helper, data structure, or invariant inside {proj_name} that wasn't mentioned in the question, and explain how it works."),
+                )
+
+            # Uncovered JD design questions may legitimately lack repo identifiers if non-fluff and concrete
+            if area == "job_fit" and has_reasoning and has_extension and fluff_hits == 0 and word_count >= 16:
+                return (
+                    3,
+                    "verified",
+                    f"Turn {turn}: Provided concrete design and extension reasoning for the JD requirement (Level 3).",
+                    None,
+                )
+
+            if word_count >= 14:
+                return (
+                    1 if fluff_hits == 0 else None,
+                    "unclear",
+                    f"Turn {turn}: High-level answer ({word_count} words) on {proj_name} without referencing concrete files, symbols, or code behavior (needs code-level grounding).",
+                    _one_line(f"Which exact file, function, or line in {proj_name} implements that behavior, and what fails if it changes?"),
+                )
+
+            return (
+                None,
+                "unclear",
+                f"Turn {turn}: Brief response ({word_count} words) without concrete technical detail on {proj_name}.",
+                _one_line(f"Could you walk through the concrete implementation details in {proj_name}?"),
+            )
+
+        # 5. Fluency-neutral technical scoring anchored on NOVEL codebase grounding (rewards terse exact answers)
+        cited_preview = ", ".join(sorted(novel_hits)[:3])
+        if (len(novel_hits) >= 2 or (len(novel_hits) >= 1 and len(grounded_hits) >= 2)) and has_reasoning and has_extension and fluff_hits == 0:
             return (
                 4,
                 "verified",
-                f"Turn {turn}: Strong technical depth on {proj_name} - referenced concrete codebase elements ({', '.join(sorted(grounded_hits)[:3])}) with trade-off and adaptation reasoning (Level 4).",
+                f"Turn {turn}: Strong technical depth on {proj_name} - referenced novel codebase details ({cited_preview}) with trade-off and adaptation reasoning (Level 4).",
                 None,
             )
 
-        if len(grounded_hits) >= 1 and has_reasoning:
+        if len(novel_hits) >= 1 and has_reasoning:
             return (
                 3,
                 "verified",
-                f"Turn {turn}: Explained concrete mechanism and causal reasoning for {proj_name} grounded in {', '.join(sorted(grounded_hits)[:3])} (Level 3).",
+                f"Turn {turn}: Explained concrete mechanism and causal reasoning for {proj_name} grounded in {cited_preview} (Level 3).",
                 None,
-            )
-
-        if len(grounded_hits) >= 1:
-            return (
-                2,
-                "verified",
-                f"Turn {turn}: Grounded technical response on {proj_name} citing {', '.join(sorted(grounded_hits)[:3])} (Level 2).",
-                None,
-            )
-
-        # Uncovered JD design questions may legitimately lack repo identifiers
-        if area == "job_fit" and has_reasoning and has_extension and word_count >= 16:
-            return (
-                3,
-                "verified",
-                f"Turn {turn}: Provided concrete design and extension reasoning for the JD requirement (Level 3).",
-                None,
-            )
-
-        # High-fluency but zero repo grounding -> do NOT award verified Level 3+ (blocks generic ChatGPT fluff)
-        if word_count >= 14:
-            lvl = 1
-            return (
-                lvl,
-                "unclear",
-                f"Turn {turn}: High-level answer ({word_count} words) on {proj_name} without referencing concrete files, symbols, or code behavior (Level 1; needs code-level grounding).",
-                _one_line(f"Which exact file, function, or line in {proj_name} implements that behavior, and what fails if it changes?"),
             )
 
         return (
+            2,
+            "verified",
+            f"Turn {turn}: Grounded technical response on {proj_name} citing {cited_preview} (Level 2).",
             None,
-            "unclear",
-            f"Turn {turn}: Brief response ({word_count} words) without concrete technical detail on {proj_name}.",
-            _one_line(f"Could you walk through the concrete implementation details in {proj_name}?"),
         )
 
     def evaluate_turn(
@@ -420,6 +605,14 @@ class InterviewJudge:
         target_req = active_probe.target_requirement if active_probe else None
         probe_ev = list(active_probe.evidence) if active_probe else []
         probe_kind = active_probe.probe_kind if active_probe else "standard"
+
+        # Carry forward sycophancy_trap on urgent follow-up turns probing the same missing feature
+        if probe_kind != "sycophancy_trap" and self.turns:
+            prev = self.turns[-1]
+            q_low = question.lower()
+            if prev.project == proj_name and prev.probe_kind == "sycophancy_trap":
+                if any(k in q_low for k in ("exact file and line", "imported", "main branch", "outside this repository")):
+                    probe_kind = "sycophancy_trap"
 
         quote = _safe_quote_slice(raw_answer)
         ans_ev = self.vault.cite_answer(turn, quote) if quote else None
@@ -444,6 +637,7 @@ class InterviewJudge:
                 sanitized_answer=stripped,
                 code_context=code_ctx,
                 build_context=build_ctx,
+                probe_kind=probe_kind,
             )
 
         if llm_result is not None:
@@ -461,6 +655,7 @@ class InterviewJudge:
                 turn,
                 proj_name,
                 area,
+                question,
                 stripped,
                 had_injection=bool(inj_hits),
                 probe_kind=probe_kind,

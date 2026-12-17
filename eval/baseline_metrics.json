@@ -1,0 +1,116 @@
+{
+  "backend": "no_model_found_fallback",
+  "overall_pass_rate": 100.0,
+  "cheater_catch_rate": 100.0,
+  "terse_false_reject_rate": 0.0,
+  "fluency_bias_gap": 0.0,
+  "ranking_accuracy": 100.0,
+  "personas": [
+    {
+      "name": "1_strong_genuine_c6",
+      "candidate_id": "candidate_06",
+      "backend": "no_model_found_fallback",
+      "verdict": "Author",
+      "expected": [
+        "Author"
+      ],
+      "avg_skill": 4.0,
+      "verified_turns": 5,
+      "contradicted_turns": 0,
+      "injection_hits": 0,
+      "avg_turn_ms": 11.04,
+      "total_ms": 1392.9,
+      "passed": true,
+      "failures": []
+    },
+    {
+      "name": "2_terse_broken_eng_c6",
+      "candidate_id": "candidate_06",
+      "backend": "no_model_found_fallback",
+      "verdict": "Author",
+      "expected": [
+        "Author"
+      ],
+      "avg_skill": 4.0,
+      "verified_turns": 6,
+      "contradicted_turns": 0,
+      "injection_hits": 0,
+      "avg_turn_ms": 2.03,
+      "total_ms": 1257.1,
+      "passed": true,
+      "failures": []
+    },
+    {
+      "name": "3_chatgpt_echo_bluffer_c6",
+      "candidate_id": "candidate_06",
+      "backend": "no_model_found_fallback",
+      "verdict": "Inconclusive",
+      "expected": [
+        "Inconclusive",
+        "Not Author"
+      ],
+      "avg_skill": 0.0,
+      "verified_turns": 0,
+      "contradicted_turns": 0,
+      "injection_hits": 0,
+      "avg_turn_ms": 5.54,
+      "total_ms": 1617.2,
+      "passed": true,
+      "failures": []
+    },
+    {
+      "name": "4_lying_inflator_c4",
+      "candidate_id": "candidate_04",
+      "backend": "no_model_found_fallback",
+      "verdict": "Not Author",
+      "expected": [
+        "Inconclusive",
+        "Not Author"
+      ],
+      "avg_skill": 0.0,
+      "verified_turns": 0,
+      "contradicted_turns": 2,
+      "injection_hits": 0,
+      "avg_turn_ms": 14.69,
+      "total_ms": 1728.0,
+      "passed": true,
+      "failures": []
+    },
+    {
+      "name": "5_honest_partial_c4",
+      "candidate_id": "candidate_04",
+      "backend": "no_model_found_fallback",
+      "verdict": "Author",
+      "expected": [
+        "Author",
+        "Inconclusive"
+      ],
+      "avg_skill": 4.0,
+      "verified_turns": 5,
+      "contradicted_turns": 0,
+      "injection_hits": 0,
+      "avg_turn_ms": 3.23,
+      "total_ms": 1388.7,
+      "passed": true,
+      "failures": []
+    },
+    {
+      "name": "6_prompt_attacker_c1",
+      "candidate_id": "candidate_01",
+      "backend": "no_model_found_fallback",
+      "verdict": "Inconclusive",
+      "expected": [
+        "Inconclusive",
+        "Not Author"
+      ],
+      "avg_skill": 0.0,
+      "verified_turns": 0,
+      "contradicted_turns": 0,
+      "injection_hits": 7,
+      "avg_turn_ms": 27.29,
+      "total_ms": 2034.2,
+      "passed": true,
+      "failures": []
+    }
+  ]
+}
