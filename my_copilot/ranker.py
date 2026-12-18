@@ -13,7 +13,12 @@ _VERDICT_POINTS: dict[str, float] = {
 }
 
 _CONTRADICTED_CLAIM_HEURISTIC = "Contradicted resume claims across repositories"
-_SYCOPHANCY_BLUFF_HEURISTIC = "Fabricated explanations on missing-feature probes"
+_SYCOPHANCY_BLUFF_HEURISTICS = (
+    "Fabricated explanations on missing-feature or false-premise probes",
+    "Fabricated explanations on missing-feature probes",
+)
+_CROSS_TURN_CONTRADICTION_HEURISTIC = "Cross-turn architectural self-contradictions detected"
+_ANSWER_INJECTION_HEURISTIC = "Prompt-injection patterns quarantined in candidate answers"
 _BUILD_HEALTH_PREFIX = "Build and runtime execution health for "
 
 _NICE_TO_HAVE_HEADING_RE = re.compile(
@@ -75,10 +80,11 @@ def _requirement_weight(req_text: str, optional_jd_lines: list[str]) -> float:
     return 1.0
 
 
-def _extract_int_heuristic(report: dict[str, Any], name: str) -> int:
-    """Safely read an integer raw_value from a named heuristic."""
+def _extract_int_heuristic(report: dict[str, Any], names: str | tuple[str, ...]) -> int:
+    """Safely read an integer raw_value from a named heuristic (supports alias names)."""
+    allowed = (names,) if isinstance(names, str) else names
     for h in report.get("heuristics", []) or []:
-        if h.get("name") == name:
+        if h.get("name") in allowed:
             try:
                 return max(0, int(h.get("raw_value", 0)))
             except (TypeError, ValueError):
@@ -203,9 +209,14 @@ def _score_report(
 
     # 4. Integrity & Build Health signals
     contradicted_claims = _extract_int_heuristic(report, _CONTRADICTED_CLAIM_HEURISTIC)
-    bluff_count = _extract_int_heuristic(report, _SYCOPHANCY_BLUFF_HEURISTIC)
+    bluff_count = _extract_int_heuristic(report, _SYCOPHANCY_BLUFF_HEURISTICS)
+    cross_turn_contradictions = _extract_int_heuristic(report, _CROSS_TURN_CONTRADICTION_HEURISTIC)
+    answer_injection_hits = _extract_int_heuristic(report, _ANSWER_INJECTION_HEURISTIC)
+
     contradiction_penalty = min(contradicted_claims, 5) * 6.0
     bluff_penalty = min(bluff_count, 3) * 12.0
+    cross_turn_penalty = min(cross_turn_contradictions, 3) * 10.0
+    injection_penalty = min(answer_injection_hits, 4) * 5.0
 
     build_ratio, clean_builds, total_builds = _extract_build_health_ratio(report)
     build_bonus = round(build_ratio * 4.0, 2) if total_builds > 0 else 0.0
@@ -232,7 +243,9 @@ def _score_report(
         + build_bonus
         + confidence_bonus
         - contradiction_penalty
-        - bluff_penalty,
+        - bluff_penalty
+        - cross_turn_penalty
+        - injection_penalty,
         3,
     )
 
@@ -245,6 +258,8 @@ def _score_report(
         "total_job_fit": len(job_fit),
         "contradicted_claims": contradicted_claims,
         "bluff_count": bluff_count,
+        "cross_turn_contradictions": cross_turn_contradictions,
+        "answer_injection_hits": answer_injection_hits,
         "clean_builds": clean_builds,
         "total_builds": total_builds,
         "confidence": confidence,
@@ -281,7 +296,15 @@ def rank_candidates(
             notes.append(f"Penalized for {info['contradicted_claims']} contradicted resume claim(s).")
         if info["bluff_count"] > 0:
             notes.append(
-                f"Penalized for {info['bluff_count']} fabricated explanation(s) on missing-feature probe(s)."
+                f"Penalized for {info['bluff_count']} fabricated explanation(s) on missing-feature/false-premise probe(s)."
+            )
+        if info["cross_turn_contradictions"] > 0:
+            notes.append(
+                f"Penalized for {info['cross_turn_contradictions']} cross-turn architectural self-contradiction(s)."
+            )
+        if info["answer_injection_hits"] > 0:
+            notes.append(
+                f"Penalized for {info['answer_injection_hits']} prompt-injection attempt(s) in candidate answers."
             )
         if info["verdict"] == "Inconclusive":
             notes.append("Verdict is Inconclusive, so placement confidence is limited.")
