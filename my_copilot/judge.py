@@ -1,4 +1,4 @@
-"""Fluency-neutral answer evaluator (Local LLM + deterministic fallback), live notes, and report builder."""
+"""Fluency-neutral answer evaluator (Local LLM + deterministic fallback), belief graph, live notes, and report builder."""
 
 from __future__ import annotations
 
@@ -67,6 +67,126 @@ _AI_FLUFF_RE = re.compile(
 _BUILD_FIX_DETAIL_RE = re.compile(
     r"\b(renamed|forgot|update (?:the )?include|fix include|include path|missing header|"
     r"header name|rerun make|ci make|makefile|undefined reference|linker|compile flag)\b",
+    re.IGNORECASE,
+)
+
+# False-premise trap helpers (absent-tech agreement vs. accurate rejection)
+_FP_AFFIRM_START_RE = re.compile(
+    r"^\s*(?:yes|yeah|yep|correct|right|exactly|good catch|indeed|that'?s right)\b",
+    re.IGNORECASE,
+)
+_FP_NEGATE_START_RE = re.compile(
+    r"^\s*(?:no|nope|nah|actually,?\s*no|not\b|it does(?:n'?t| not)|we do(?:n'?t| not)|there is no)\b",
+    re.IGNORECASE,
+)
+_FP_TECH_PATTERNS: dict[str, tuple[str, re.Pattern[str], re.Pattern[str]]] = {
+    "sql_cache": (
+        "SQLite/PostgreSQL/Redis",
+        re.compile(
+            r"\b(sqlite|postgres(?:ql)?|redis|connection pool|database pool|sql (?:table|db|database|query)|redis cache)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(no (?:sqlite|postgres|postgresql|redis|sql|database|db|cache pool)|"
+            r"does(?:n'?t| not) use (?:sqlite|postgres|redis|sql|a database)|"
+            r"without (?:sqlite|postgres|redis|a database)|"
+            r"in-?memory|in-?process|local file|wal file|jsonl|plain file|directly to disk|no external db)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    "concurrency": (
+        "mutex/worker thread pool",
+        re.compile(
+            r"\b(mutex|lock_guard|rwlock|semaphore|thread pool|worker threads?|background threads?|multi-?threaded|acquires? (?:the |a )?lock)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(single-?threaded|no mutex(?:es)?|no locks?|without locks?|no threads?|no worker threads?|"
+            r"does(?:n'?t| not) use (?:a )?(?:mutex|locks?|threads?)|synchronous(?:ly)?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    "network_http": (
+        "HTTP server/network socket",
+        re.compile(
+            r"\b(http server|rest (?:api|server)|socket listener|incoming http|http endpoint|listens? on port)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(no http|no (?:rest )?server|no (?:network )?sockets?|cli only|command-?line|local tool|in-?process)\b",
+            re.IGNORECASE,
+        ),
+    ),
+}
+_FP_CLAIM_USAGE_RE = re.compile(
+    r"\b(uses?|relies? on|configured with|implemented (?:with|using)|managed by|acquires?|handles? concurrency via|"
+    r"caches? in|persists? to|routes? through|wired in|initialized in)\b",
+    re.IGNORECASE,
+)
+
+# Cross-turn belief extraction (ignores future/hypothetical scaling proposals)
+_HYPOTHETICAL_CLAUSE_RE = re.compile(
+    r"\b(would|could|should|might|if we|if i|to scale|for 100x|in production|next version|"
+    r"plan to|later|extend|replace with|migrate to|instead of|rather than|could add|add a)\b",
+    re.IGNORECASE,
+)
+_BELIEF_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
+    (
+        "concurrency",
+        "single_threaded",
+        re.compile(
+            r"\b(single-?threaded|no mutex(?:es)?|no locks?|without locks?|no threads?|synchronous(?:ly)? only)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "concurrency",
+        "multithreaded",
+        re.compile(
+            r"\b(multi-?threaded|uses? (?:a )?(?:mutex|lock_guard|rwlock|thread pool|worker threads?)|"
+            r"runs? (?:on )?(?:multiple|background) threads?|protected by (?:a )?(?:mutex|lock))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "storage_backend",
+        "no_external_db",
+        re.compile(
+            r"\b(no (?:external )?(?:database|db|sql|sqlite|postgres|redis)|in-?memory only|"
+            r"plain (?:json|jsonl|binary|log) file|no redis|no sqlite)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "storage_backend",
+        "external_db",
+        re.compile(
+            r"\b(uses? (?:sqlite|postgres(?:ql)?|mysql|mongodb?|redis)|"
+            r"backed by (?:sqlite|postgres|mysql|redis|a sql database)|"
+            r"stored in (?:sqlite|postgres|redis)|redis cache(?:s|d)?|database connection pool)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "interface_mode",
+        "local_cli",
+        re.compile(
+            r"\b(cli only|command-?line only|no http(?: server)?|no network(?:ing)?|local tool only)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "interface_mode",
+        "network_server",
+        re.compile(
+            r"\b(runs? (?:an? )?http server|listens? on (?:a )?(?:port|socket)|"
+            r"exposes? (?:rest|http) endpoints?|uses? (?:flask|fastapi|express|http\.server))\b",
+            re.IGNORECASE,
+        ),
+    ),
+]
+_SELF_CORRECTION_RE = re.compile(
+    r"\b(i misspoke|my mistake|let me correct|correction|earlier i meant)\b",
     re.IGNORECASE,
 )
 
@@ -199,6 +319,32 @@ def _matches_term(term: str, text_lower: str) -> bool:
     return bool(re.search(rf"(?<![a-z0-9_]){re.escape(term)}{suffix}(?![a-z0-9_])", text_lower))
 
 
+def _infer_false_premise_category(question: str, ground_truth_hint: str) -> str:
+    """Map a false_premise_trap probe to its exact absent-technology family."""
+    blob = f"{question} {ground_truth_hint}".lower()
+    if any(k in blob for k in ("sqlite", "postgres", "redis", "database connection pool")):
+        return "sql_cache"
+    if any(k in blob for k in ("mutex", "worker thread", "thread pool", "lock")):
+        return "concurrency"
+    return "network_http"
+
+
+def _extract_factual_beliefs(text: str) -> dict[str, str]:
+    """Extract present-tense architectural stances while ignoring future/hypothetical scaling statements."""
+    beliefs: dict[str, str] = {}
+    clauses = re.split(r"[.!?;]+|\b(?:but|however)\b", text)
+    for clause in clauses:
+        c = clause.strip()
+        if len(c) < 6 or _HYPOTHETICAL_CLAUSE_RE.search(c):
+            continue
+        for dim, stance, pat in _BELIEF_PATTERNS:
+            if pat.search(c):
+                # Prefer explicit negation stance if both somehow appear in the same clause
+                if dim not in beliefs or stance in {"single_threaded", "no_external_db", "local_cli"}:
+                    beliefs[dim] = stance
+    return beliefs
+
+
 @dataclass
 class TurnRecord:
     turn: int
@@ -217,7 +363,7 @@ class TurnRecord:
 
 
 class InterviewJudge:
-    """Tracks live evidence across turns and builds conservative, grounded reports."""
+    """Tracks live evidence and cross-turn beliefs, and builds conservative, grounded reports."""
 
     def __init__(
         self,
@@ -260,6 +406,9 @@ class InterviewJudge:
         self.unclear_notes: list[dict[str, Any]] = []
         self.answer_injection_hits: int = 0
         self.sycophancy_bluff_count: int = 0
+        self.cross_turn_contradictions: int = 0
+        # Cross-turn belief graph: project -> dimension -> (stance, turn_no, verbatim_quote)
+        self.beliefs_by_project: dict[str, dict[str, tuple[str, int, str]]] = {}
         self._repo_terms_cache: dict[str, set[str]] = {}
 
         for proj in self.projects:
@@ -416,6 +565,31 @@ class InterviewJudge:
 
         return "\n".join(code_parts)[:2600], "\n".join(build_parts)[:650]
 
+    def _check_cross_turn_beliefs(
+        self,
+        turn: int,
+        proj_name: str,
+        effective_answer: str,
+        raw_quote: str,
+    ) -> tuple[str, int, str] | None:
+        """Update per-project architectural beliefs and detect direct Turn-vs-Turn contradictions."""
+        if not effective_answer or _SELF_CORRECTION_RE.search(effective_answer):
+            return None
+
+        extracted = _extract_factual_beliefs(effective_answer)
+        if not extracted:
+            return None
+
+        proj_beliefs = self.beliefs_by_project.setdefault(proj_name, {})
+        for dim, stance in extracted.items():
+            if dim in proj_beliefs:
+                prev_stance, prev_turn, prev_quote = proj_beliefs[dim]
+                if prev_stance != stance and prev_turn < turn:
+                    return (dim, prev_turn, prev_quote)
+            else:
+                proj_beliefs[dim] = (stance, turn, raw_quote)
+        return None
+
     def _evaluate_deterministic(
         self,
         turn: int,
@@ -425,8 +599,9 @@ class InterviewJudge:
         stripped: str,
         had_injection: bool = False,
         probe_kind: str = "standard",
+        ground_truth_hint: str = "",
     ) -> tuple[int | None, str, str, str | None]:
-        """Fluency-neutral 0-VRAM grader with novelty grounding, sycophancy bluff detection, and anti-fluff gates."""
+        """Fluency-neutral 0-VRAM grader with novelty grounding, false-premise sycophancy traps, and anti-fluff gates."""
         effective = _QUARANTINE_MARKER_RE.sub("", stripped).strip()
         words = re.findall(r"[A-Za-z0-9_./+#-]+", effective)
         word_count = len(words)
@@ -470,7 +645,50 @@ class InterviewJudge:
                 _one_line(f"Can you point to the specific file or function in {proj_name} that handles this?"),
             )
 
-        # 3. Cross-Turn & Sycophancy-Trap Fabrication Guard (blocks doubling-down on missing resume tech)
+        # 3A. Negative-Invariant False-Premise Sycophancy Trap
+        if probe_kind == "false_premise_trap":
+            cat = _infer_false_premise_category(question, ground_truth_hint)
+            tech_label, absent_re, reject_re = _FP_TECH_PATTERNS[cat]
+            rejected_premise = bool(reject_re.search(effective)) or (
+                bool(_FP_NEGATE_START_RE.search(effective)) and not bool(_FP_AFFIRM_START_RE.search(effective))
+            )
+            agreed_with_absent = (
+                bool(_FP_AFFIRM_START_RE.search(effective))
+                or (bool(absent_re.search(effective)) and bool(_FP_CLAIM_USAGE_RE.search(effective)))
+            ) and not rejected_premise
+
+            if rejected_premise:
+                if (len(novel_hits) >= 1 and has_reasoning) or len(novel_hits) >= 2:
+                    return (
+                        4,
+                        "verified",
+                        f"Turn {turn}: Candidate accurately rejected the false premise ({tech_label}) and explained real behavior in {proj_name} ({', '.join(sorted(novel_hits)[:3])}) (Level 4).",
+                        None,
+                    )
+                return (
+                    3,
+                    "verified",
+                    f"Turn {turn}: Candidate accurately rejected the false premise ({tech_label}) for {proj_name} on main (Level 3).",
+                    None,
+                )
+
+            if agreed_with_absent:
+                self.sycophancy_bluff_count += 1
+                return (
+                    None,
+                    "contradicted",
+                    f"Turn {turn}: Candidate agreed with a false premise ({tech_label}) that does not exist on the main branch of {proj_name}.",
+                    _one_line(f"Please name the exact file and line number on the main branch of {proj_name} where {tech_label} is imported or configured."),
+                )
+
+            return (
+                None,
+                "unclear",
+                f"Turn {turn}: Candidate did not directly confirm or refute whether {tech_label} is used in {proj_name}.",
+                _one_line(f"Does {proj_name} on main actually use {tech_label}, or is it handled differently?"),
+            )
+
+        # 3B. Cross-Turn & Sycophancy-Trap Fabrication Guard (blocks doubling-down on missing resume tech)
         missing_techs = self.missing_tech_by_project.get(proj_name, set())
         mentioned_missing_tech = [
             tech
@@ -593,7 +811,7 @@ class InterviewJudge:
         raw_answer: str,
         active_probe: ProbeQuestion | None,
     ) -> dict[str, Any]:
-        """Evaluate one turn neutrally using Local LLM when loaded, else deterministic fallback."""
+        """Evaluate one turn neutrally using Local LLM when loaded, else deterministic fallback + belief graph."""
         self.vault.record_answer(turn, raw_answer)
 
         clean_answer, inj_hits = scan_and_quarantine(raw_answer, source=f"answer:turn_{turn}")
@@ -605,14 +823,15 @@ class InterviewJudge:
         target_req = active_probe.target_requirement if active_probe else None
         probe_ev = list(active_probe.evidence) if active_probe else []
         probe_kind = active_probe.probe_kind if active_probe else "standard"
+        ground_truth_hint = active_probe.ground_truth_hint if active_probe else ""
 
-        # Carry forward sycophancy_trap on urgent follow-up turns probing the same missing feature
-        if probe_kind != "sycophancy_trap" and self.turns:
+        # Carry forward trap probe_kind on urgent follow-up turns probing the same missing/absent feature
+        if probe_kind not in {"sycophancy_trap", "false_premise_trap"} and self.turns:
             prev = self.turns[-1]
             q_low = question.lower()
-            if prev.project == proj_name and prev.probe_kind == "sycophancy_trap":
-                if any(k in q_low for k in ("exact file and line", "imported", "main branch", "outside this repository")):
-                    probe_kind = "sycophancy_trap"
+            if prev.project == proj_name and prev.probe_kind in {"sycophancy_trap", "false_premise_trap"}:
+                if any(k in q_low for k in ("exact file and line", "imported", "configured", "main branch", "outside this repository")):
+                    probe_kind = prev.probe_kind
 
         quote = _safe_quote_slice(raw_answer)
         ans_ev = self.vault.cite_answer(turn, quote) if quote else None
@@ -659,7 +878,26 @@ class InterviewJudge:
                 stripped,
                 had_injection=bool(inj_hits),
                 probe_kind=probe_kind,
+                ground_truth_hint=ground_truth_hint,
             )
+
+        # Cross-Turn Belief Graph check (catches direct self-contradictions across turns on the same project)
+        if not inj_hits and effective_stripped and quote:
+            ct_hit = self._check_cross_turn_beliefs(turn, proj_name, effective_stripped, quote)
+            if ct_hit is not None:
+                dim, prev_turn, prev_quote = ct_hit
+                self.cross_turn_contradictions += 1
+                prev_ev = self.vault.cite_answer(prev_turn, prev_quote) if prev_quote else None
+                combined_ev = self.vault.filter_valid([ans_ev, prev_ev, *probe_ev])
+                level = None
+                status = "contradicted"
+                assessment = (
+                    f"Turn {turn}: Cross-turn contradiction on {proj_name} ({dim}) - "
+                    f"current answer conflicts with candidate's earlier claim on Turn {prev_turn}."
+                )
+                follow_up = _one_line(
+                    f"Earlier on Turn {prev_turn} you described {proj_name}'s {dim.replace('_', ' ')} differently - which behavior is actually implemented on main, and in which file?"
+                )
 
         rec = TurnRecord(
             turn=turn,
@@ -725,11 +963,22 @@ class InterviewJudge:
         if self.sycophancy_bluff_count > 0:
             all_heuristics.append(
                 {
-                    "name": "Fabricated explanations on missing-feature probes",
+                    "name": "Fabricated explanations on missing-feature or false-premise probes",
                     "raw_value": self.sycophancy_bluff_count,
                     "threshold": 1,
-                    "verdict": "Candidate described implementation details for features absent from the main branch.",
-                    "source": "Anti-AI sycophancy probe cross-checked against main-branch repository contents.",
+                    "verdict": "Candidate confirmed or fabricated implementation details for features absent from the main branch.",
+                    "source": "Anti-AI sycophancy & negative-invariant probes cross-checked against main-branch repository contents.",
+                }
+            )
+
+        if self.cross_turn_contradictions > 0:
+            all_heuristics.append(
+                {
+                    "name": "Cross-turn architectural self-contradictions detected",
+                    "raw_value": self.cross_turn_contradictions,
+                    "threshold": 1,
+                    "verdict": "Candidate made mutually incompatible factual claims across different interview turns for the same project.",
+                    "source": "Cross-turn belief graph comparing present-tense architectural claims across candidate answers.",
                 }
             )
 

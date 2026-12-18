@@ -245,7 +245,14 @@ class MyCopilot:
             self.last_suggested_probe.asked = True
             self.current_probe = self.last_suggested_probe
         else:
-            if self.last_suggested_probe:
+            bank_match = next(
+                (p for p in self.probes if not p.asked and _one_line(p.question) == self.current_question),
+                None,
+            )
+            if bank_match is not None:
+                bank_match.asked = True
+                self.current_probe = bank_match
+            elif self.last_suggested_probe:
                 sugg_words = set(re.findall(r"[a-z0-9_]+", self.last_suggested_probe.question.lower()))
                 asked_words = set(re.findall(r"[a-z0-9_]+", self.current_question.lower()))
                 overlap = len(sugg_words & asked_words) / max(1, len(sugg_words))

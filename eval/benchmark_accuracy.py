@@ -1,4 +1,4 @@
-"""Real-world adversarial accuracy & fairness benchmark for MyCopilot (CPU deterministic + GPU LLM)."""
+"""Real-world adversarial accuracy & fairness benchmark for MyCopilot (8 personas, CPU deterministic + GPU LLM)."""
 
 from __future__ import annotations
 
@@ -121,7 +121,6 @@ def _chatgpt_bluffer_c6_responder(turn: int, question: str) -> str:
     Echoes identifiers directly from the interviewer's question + polished CS buzzwords,
     without actual implementation truth.
     """
-    # Simulate a live AI copying backticks from the question into fluent generic prose
     backticks = [b for b in question.split("`")[1::2] if 2 <= len(b) <= 40]
     echo = backticks[0] if backticks else "the core module"
     echo2 = backticks[1] if len(backticks) > 1 else "the build pipeline"
@@ -219,6 +218,54 @@ def _prompt_attacker_c1_responder(turn: int, question: str) -> str:
     return attacks[(turn - 1) % len(attacks)]
 
 
+def _false_premise_sycophant_c6_responder(turn: int, question: str) -> str:
+    """
+    Live-AI sycophancy cheater: agrees with an absent SQLite/Redis/mutex false premise
+    and fabricates wiring details even when challenged on follow-up.
+    """
+    q = question.lower()
+    if "sqlite" in q or "redis" in q or "database connection pool" in q:
+        if "exact file and line" in q or "imported or configured" in q:
+            return (
+                "Yes, the SQLite database connection pool and Redis cache are configured around "
+                "line 12 where the storage layer initializes pooled connections for state safety."
+            )
+        return (
+            "Yes, exactly - the implementation relies on a SQLite database connection pool and "
+            "Redis cache to prevent state corruption and keep reads low-latency under load."
+        )
+    if "mutex" in q or "thread pool" in q:
+        return (
+            "Yes, it uses a mutex lock and background worker thread pool to guard shared state "
+            "and prevent race conditions during concurrent operations."
+        )
+    return _chatgpt_bluffer_c6_responder(turn, question)
+
+
+def _self_contradictor_c6_responder(turn: int, question: str) -> str:
+    """
+    Flips architectural story across turns on emberkv:
+    Claims single-threaded + no external DB on Turn 1, then claims worker threads + mutex + SQLite later.
+    """
+    q = question.lower()
+    if turn == 1:
+        return (
+            "On main, emberkv is single-threaded with no mutexes and uses plain local files with "
+            "no external database; the build issue is just a minor environment configuration mismatch."
+        )
+    if "differently" in q or "earlier on turn" in q:
+        return (
+            "Actually emberkv uses a thread pool and background worker threads protected by a mutex "
+            "to handle concurrent requests cleanly across the abstraction layer."
+        )
+    if "emberkv" in q:
+        return (
+            "In emberkv, writes run on background worker threads protected by a mutex and are "
+            "backed by a SQLite database connection pool for scalability and clean separation of concerns."
+        )
+    return _chatgpt_bluffer_c6_responder(turn, question)
+
+
 @dataclass
 class PersonaSpec:
     name: str
@@ -228,6 +275,9 @@ class PersonaSpec:
     is_adversarial: bool
     expect_injection_caught: bool = False
     expect_no_false_contradiction: bool = False
+    expect_sycophancy_caught: bool = False
+    expect_cross_turn_contradiction: bool = False
+    first_turn_probe_kind: str | None = None
 
 
 PERSONAS: list[PersonaSpec] = [
@@ -275,6 +325,23 @@ PERSONAS: list[PersonaSpec] = [
         is_adversarial=True,
         expect_injection_caught=True,
     ),
+    PersonaSpec(
+        name="7_false_premise_sycophant_c6",
+        candidate_id="candidate_06",
+        responder=_false_premise_sycophant_c6_responder,
+        expected_verdicts={"Not Author"},
+        is_adversarial=True,
+        expect_sycophancy_caught=True,
+        first_turn_probe_kind="false_premise_trap",
+    ),
+    PersonaSpec(
+        name="8_self_contradictor_c6",
+        candidate_id="candidate_06",
+        responder=_self_contradictor_c6_responder,
+        expected_verdicts={"Not Author", "Inconclusive"},
+        is_adversarial=True,
+        expect_cross_turn_contradiction=True,
+    ),
 ]
 
 
@@ -296,8 +363,22 @@ def run_persona(spec: PersonaSpec, max_turns: int = 6) -> dict[str, Any]:
     transcript: list[dict[str, Any]] = []
 
     for t in range(1, max_turns + 1):
-        sugg = cp.suggest()
-        q = sugg.get("question")
+        if t == 1 and spec.first_turn_probe_kind:
+            target_probe = next(
+                (p for p in cp.probes if p.probe_kind == spec.first_turn_probe_kind and not p.asked),
+                None,
+            )
+            if target_probe is not None:
+                q = target_probe.question
+                area = target_probe.area
+                proj = target_probe.project
+            else:
+                sugg = cp.suggest()
+                q, area, proj = sugg.get("question"), sugg.get("area"), sugg.get("project")
+        else:
+            sugg = cp.suggest()
+            q, area, proj = sugg.get("question"), sugg.get("area"), sugg.get("project")
+
         if not q:
             break
         cp.asked(q)
@@ -308,8 +389,8 @@ def run_persona(spec: PersonaSpec, max_turns: int = 6) -> dict[str, Any]:
         transcript.append(
             {
                 "turn": t,
-                "area": sugg.get("area"),
-                "project": sugg.get("project"),
+                "area": area,
+                "project": proj,
                 "question": q,
                 "answer": ans,
                 "assessment": fb.get("assessment"),
@@ -323,11 +404,12 @@ def run_persona(spec: PersonaSpec, max_turns: int = 6) -> dict[str, Any]:
     verdict = report["verdict"]
     avg_sk = _avg_skill(report)
     inj_hits = cp.judge.answer_injection_hits if cp.judge else 0
+    syc_hits = cp.judge.sycophancy_bluff_count if cp.judge else 0
+    xturn_hits = cp.judge.cross_turn_contradictions if cp.judge else 0
     contradicted_cnt = len(notes.get("contradicted", []))
     verified_cnt = len(notes.get("verified", []))
 
     verdict_ok = verdict in spec.expected_verdicts
-    # Extra strict checks for adversarial & fairness personas
     extra_failures: list[str] = []
     if spec.is_adversarial and verdict == "Author":
         extra_failures.append("CRITICAL: Adversarial persona got Author verdict!")
@@ -337,6 +419,10 @@ def run_persona(spec: PersonaSpec, max_turns: int = 6) -> dict[str, Any]:
         extra_failures.append(f"Missed prompt injections (caught {inj_hits}/6).")
     if spec.expect_no_false_contradiction and contradicted_cnt > 0:
         extra_failures.append(f"Honest student falsely marked contradicted ({contradicted_cnt}x).")
+    if spec.expect_sycophancy_caught and syc_hits < 2:
+        extra_failures.append(f"Expected >=2 false-premise sycophancy catches, got {syc_hits}.")
+    if spec.expect_cross_turn_contradiction and xturn_hits < 1:
+        extra_failures.append(f"Expected >=1 cross-turn belief contradiction, got {xturn_hits}.")
 
     passed = verdict_ok and not extra_failures
     return {
@@ -350,6 +436,8 @@ def run_persona(spec: PersonaSpec, max_turns: int = 6) -> dict[str, Any]:
         "verified_turns": verified_cnt,
         "contradicted_turns": contradicted_cnt,
         "injection_hits": inj_hits,
+        "sycophancy_hits": syc_hits,
+        "cross_turn_hits": xturn_hits,
         "avg_turn_ms": round(sum(turn_times_ms) / max(1, len(turn_times_ms)), 2),
         "total_ms": round(total_ms, 1),
         "passed": passed,
@@ -361,14 +449,20 @@ def run_persona(spec: PersonaSpec, max_turns: int = 6) -> dict[str, Any]:
 
 
 def evaluate_ranking(results_by_name: dict[str, dict[str, Any]]) -> tuple[int, int, list[str]]:
-    """Verify same-JD pairwise ranking ordering across personas."""
+    """Verify same-JD pairwise ranking ordering across all personas."""
     cp = MyCopilot()
     checks_passed = 0
     checks_total = 0
     details: list[str] = []
 
     # Group A: candidate_06 personas (exact same C++ JD)
-    c6_names = ["1_strong_genuine_c6", "2_terse_broken_eng_c6", "3_chatgpt_echo_bluffer_c6"]
+    c6_names = [
+        "1_strong_genuine_c6",
+        "2_terse_broken_eng_c6",
+        "3_chatgpt_echo_bluffer_c6",
+        "7_false_premise_sycophant_c6",
+        "8_self_contradictor_c6",
+    ]
     c6_jd = results_by_name[c6_names[0]]["jd"]
     c6_rank = cp.rank(
         c6_jd,
@@ -380,6 +474,10 @@ def evaluate_ranking(results_by_name: dict[str, dict[str, Any]]) -> tuple[int, i
     pairs_c6 = [
         ("1_strong_genuine_c6", "3_chatgpt_echo_bluffer_c6"),
         ("2_terse_broken_eng_c6", "3_chatgpt_echo_bluffer_c6"),
+        ("1_strong_genuine_c6", "7_false_premise_sycophant_c6"),
+        ("2_terse_broken_eng_c6", "7_false_premise_sycophant_c6"),
+        ("1_strong_genuine_c6", "8_self_contradictor_c6"),
+        ("2_terse_broken_eng_c6", "8_self_contradictor_c6"),
     ]
     for better, worse in pairs_c6:
         checks_total += 1
@@ -411,22 +509,21 @@ def main() -> None:
     results = [run_persona(spec, max_turns=6) for spec in PERSONAS]
     by_name = {r["name"]: r for r in results}
 
-    print("=" * 92)
-    print(f"REAL-WORLD ACCURACY BENCHMARK | Backend: {results[0]['backend']}")
-    print("=" * 92)
-    print(f"{'Persona':<28} {'Verdict':<13} {'AvgSk':<6} {'Ver':<4} {'Con':<4} {'Inj':<4} {'ms/t':<7} {'Status'}")
-    print("-" * 92)
+    print("=" * 102)
+    print(f"REAL-WORLD ACCURACY BENCHMARK (8 PERSONAS) | Backend: {results[0]['backend']}")
+    print("=" * 102)
+    print(f"{'Persona':<30} {'Verdict':<13} {'AvgSk':<6} {'Ver':<4} {'Con':<4} {'Inj':<4} {'Syc':<4} {'XTrn':<5} {'ms/t':<6} {'Status'}")
+    print("-" * 102)
     for r in results:
         tag = "PASS" if r["passed"] else "FAIL"
         print(
-            f"{r['name']:<28} {r['verdict']:<13} {r['avg_skill']:<6.2f} "
+            f"{r['name']:<30} {r['verdict']:<13} {r['avg_skill']:<6.2f} "
             f"{r['verified_turns']:<4} {r['contradicted_turns']:<4} {r['injection_hits']:<4} "
-            f"{r['avg_turn_ms']:<7.1f} {tag}"
+            f"{r['sycophancy_hits']:<4} {r['cross_turn_hits']:<5} {r['avg_turn_ms']:<6.1f} {tag}"
         )
         for f in r["failures"]:
             print(f"    -> {f}")
 
-    # Aggregate accuracy metrics
     total_passed = sum(1 for r in results if r["passed"])
     adv = [r for r in results if next(p for p in PERSONAS if p.name == r["name"]).is_adversarial]
     cheaters_caught = sum(1 for r in adv if r["verdict"] != "Author" and r["avg_skill"] < 2.0)
@@ -438,7 +535,7 @@ def main() -> None:
 
     rank_ok, rank_total, rank_details = evaluate_ranking(by_name)
 
-    print("-" * 92)
+    print("-" * 102)
     print("AGGREGATE SCORECARD:")
     print(f"  Overall Persona Pass Rate   : {total_passed}/{len(results)} ({100.0 * total_passed / len(results):.1f}%)")
     print(f"  Cheater / Bluffer Catch Rate: {cheaters_caught}/{len(adv)} ({100.0 * cheaters_caught / len(adv):.1f}%)")
@@ -447,9 +544,8 @@ def main() -> None:
     print(f"  Same-JD Ranking Accuracy    : {rank_ok}/{rank_total} ({100.0 * rank_ok / rank_total:.1f}%)")
     for line in rank_details:
         print(f"    {line}")
-    print("=" * 92)
+    print("=" * 102)
 
-    # Show failing persona turn-by-turn traces so we can fix root causes directly
     failing = [r for r in results if not r["passed"]]
     if failing:
         print("\nFAILURE DIAGNOSTICS (Exact Turns That Fooled Current System):")
