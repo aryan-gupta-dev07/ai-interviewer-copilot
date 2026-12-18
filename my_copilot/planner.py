@@ -8,7 +8,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from my_copilot.evidence import EvidenceVault
-from my_copilot.forensics import DiffHunk, RepoForensics
+from my_copilot.forensics import (
+    CallEdge,
+    CommitEvolution,
+    DiffHunk,
+    FalsePremiseAnchor,
+    RepoForensics,
+    UntestedSymbol,
+)
 
 _STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "for", "from", "has",
@@ -302,6 +309,24 @@ def _keywords(text: str) -> set[str]:
     return {t.strip(".-") for t in tokens if len(t.strip(".-")) >= 2 and t.strip(".-") not in _STOPWORDS}
 
 
+def _safe_cite_code(
+    vault: EvidenceVault,
+    repo: str,
+    repo_files: dict[str, list[str]],
+    path: str,
+    start_line: int,
+    end_line: int,
+) -> dict[str, Any] | None:
+    """Clamp line bounds strictly to file length before issuing a verified code citation."""
+    lines = repo_files.get(path)
+    if not lines:
+        return None
+    max_l = len(lines)
+    s_l = max(1, min(start_line, max_l))
+    e_l = max(s_l, min(end_line, max_l))
+    return vault.cite_code(repo, path, s_l, e_l)
+
+
 @dataclass
 class JDRequirement:
     text: str
@@ -330,7 +355,9 @@ class ProbeQuestion:
     evidence: list[dict[str, Any]]
     target_requirement: str | None = None
     asked: bool = False
-    probe_kind: str = "standard"  # sycophancy_trap | git_diff_causal | test_mutation | build_failure | bulk_history | standard
+    # sycophancy_trap | false_premise_trap | git_diff_causal | commit_evolution |
+    # cross_file_flow | untested_blindspot | test_mutation | build_failure | bulk_history | standard
+    probe_kind: str = "standard"
     ground_truth_hint: str = ""
 
 
@@ -863,10 +890,9 @@ def _verify_claim_deterministic(
             c_ev = vault.cite_commit(repo, sha)
             extra_code = None
             if best_hunk and best_hunk.exists_on_main and best_hunk.path in repo_files_map:
-                max_l = len(repo_files_map[best_hunk.path])
-                s_l = max(1, min(best_hunk.new_start, max_l))
-                e_l = max(s_l, min(best_hunk.new_end, max_l))
-                extra_code = vault.cite_code(repo, best_hunk.path, s_l, e_l)
+                extra_code = _safe_cite_code(
+                    vault, repo, repo_files_map, best_hunk.path, best_hunk.new_start, best_hunk.new_end
+                )
             if c_ev:
                 return {
                     "claim": claim_text,
@@ -1062,6 +1088,7 @@ def _build_project_statements(
 ) -> list[dict[str, Any]]:
     """Create 100% evidence-backed factual statements for the interviewer brief."""
     repo = forensics.repo_name
+    repo_files = vault.repo_files.get(repo, {})
     statements: list[dict[str, Any]] = []
 
     if forensics.commits:
@@ -1086,7 +1113,7 @@ def _build_project_statements(
 
     anchor_file = _pick_key_file(forensics, vault)
     if anchor_file:
-        code_ev = vault.cite_code(repo, anchor_file, 1, 20)
+        code_ev = _safe_cite_code(vault, repo, repo_files, anchor_file, 1, 20)
         if code_ev:
             statements.append(
                 {
@@ -1099,13 +1126,48 @@ def _build_project_statements(
                 }
             )
 
+    # Deep Code Intelligence summary statement (cross-file call graph, evolutions, untested blind spots)
+    if forensics.call_edges or forensics.commit_evolutions or forensics.untested_symbols:
+        deep_parts: list[str] = []
+        deep_evs: list[dict[str, Any] | None] = []
+        if forensics.call_edges:
+            e0: CallEdge = forensics.call_edges[0]
+            deep_parts.append(
+                f"{len(forensics.call_edges)} cross-file call edge(s) (e.g. `{e0.caller_path}:{e0.caller_symbol}` -> `{e0.callee_path}:{e0.callee_symbol}`)"
+            )
+            deep_evs.append(_safe_cite_code(vault, repo, repo_files, e0.caller_path, max(1, e0.caller_line - 1), e0.caller_line + 2))
+            deep_evs.append(_safe_cite_code(vault, repo, repo_files, e0.callee_path, e0.callee_line, e0.callee_end_line))
+        if forensics.commit_evolutions:
+            ev0: CommitEvolution = forensics.commit_evolutions[0]
+            deep_parts.append(
+                f"{len(forensics.commit_evolutions)} multi-commit file evolution(s) (top: `{ev0.path}` across {ev0.touch_count} commits)"
+            )
+            if not deep_evs:
+                deep_evs.append(vault.cite_commit(repo, ev0.later_sha))
+        if forensics.untested_symbols:
+            u0: UntestedSymbol = forensics.untested_symbols[0]
+            deep_parts.append(
+                f"{len(forensics.untested_symbols)} untested core symbol(s) (e.g. `{u0.name}` in `{u0.path}`)"
+            )
+            if not deep_evs:
+                deep_evs.append(_safe_cite_code(vault, repo, repo_files, u0.path, u0.start_line, u0.end_line))
+
+        valid_deep_evs = vault.filter_valid(deep_evs)[:2]
+        if valid_deep_evs and deep_parts:
+            statements.append(
+                {
+                    "text": f"Deep code graph: {'; '.join(deep_parts)}.",
+                    "evidence": valid_deep_evs,
+                }
+            )
+
     if forensics.build_status != "success":
         err_quote = forensics.build_error_lines[0] if forensics.build_error_lines else None
         build_ev = vault.cite_build(repo, err_quote) or vault.cite_build(repo)
         err_code_ev = None
         if forensics.build_error_contexts:
             ctx = forensics.build_error_contexts[0]
-            err_code_ev = vault.cite_code(repo, ctx.path, ctx.start_line, ctx.end_line)
+            err_code_ev = _safe_cite_code(vault, repo, repo_files, ctx.path, ctx.start_line, ctx.end_line)
         evs = vault.filter_valid([build_ev, err_code_ev])
         if evs:
             err_note = f" First error: `{err_quote}`." if err_quote else ""
@@ -1147,7 +1209,7 @@ def _compile_probes_for_project(
     rank_bonus: int,
     verified_claims: list[dict[str, Any]] | None = None,
 ) -> list[ProbeQuestion]:
-    """Generate targeted Level 1-4 anti-AI probes anchored to real code, diffs, commits, tests, and claims."""
+    """Generate targeted Level 1-4 anti-AI probes anchored to call graphs, evolutions, diffs, tests, and invariants."""
     probes: list[ProbeQuestion] = []
     if forensics is None:
         ev = vault.filter_valid([vault.cite_resume(project.raw_claims[0])] if project.raw_claims else [])
@@ -1156,7 +1218,9 @@ def _compile_probes_for_project(
                 question=_one_line(
                     f"Your resume lists {project.name} without a linked repository - what problem did it solve and which part did you personally build?"
                 ),
-                reason=_one_line(f"Verify ownership and core understanding for unlinked project {project.name}."),
+                reason=_one_line(
+                    f"Unlinked project ownership check for {project.name}. Author expects: concrete architecture & personal scope | Bluffer: vague high-level summary."
+                ),
                 area="ownership",
                 project=project.name,
                 level=1,
@@ -1170,7 +1234,7 @@ def _compile_probes_for_project(
     repo_files = vault.repo_files.get(repo, {})
     anchor_file = _pick_key_file(forensics, vault)
     anchor_ev = (
-        vault.cite_code(repo, anchor_file, 1, 25)
+        _safe_cite_code(vault, repo, repo_files, anchor_file, 1, 25)
         if anchor_file
         else (vault.cite_commit(repo, forensics.commits[0].sha) if forensics.commits else None)
     )
@@ -1186,7 +1250,7 @@ def _compile_probes_for_project(
                     f"Your resume notes `{claim_snip}` for {project.name}, which is not visible on the main branch of `{repo}` - where is that implemented, or was it kept outside this repository?"
                 ),
                 reason=_one_line(
-                    f"Neutral claim-contradiction probe for {project.name}: distinguishes honest explanation from fabricated details."
+                    f"Contradicted-claim check ({repo}). Author expects: candidly clarifies branch/scope | Bluffer: fabricates files or wiring on main."
                 ),
                 area="ownership",
                 project=project.name,
@@ -1205,7 +1269,7 @@ def _compile_probes_for_project(
         err_loc = ""
         if forensics.build_error_contexts:
             ctx = forensics.build_error_contexts[0]
-            err_code_ev = vault.cite_code(repo, ctx.path, ctx.start_line, ctx.end_line)
+            err_code_ev = _safe_cite_code(vault, repo, repo_files, ctx.path, ctx.start_line, ctx.end_line)
             err_loc = f" at `{ctx.path}:{ctx.line_no}`"
         ev = vault.filter_valid([vault.cite_build(repo, err) or vault.cite_build(repo), err_code_ev or anchor_ev])
         probes.append(
@@ -1213,7 +1277,9 @@ def _compile_probes_for_project(
                 question=_one_line(
                     f"In {project.name}, the build fails{err_loc} with `{_shorten(err, 100)}` - what caused this error and how would you fix it?"
                 ),
-                reason=_one_line(f"Build failed on main; genuine authors can diagnose their own build breakage in {repo}."),
+                reason=_one_line(
+                    f"Build-failure probe ({repo}). Author expects: exact missing symbol/header root cause & concrete fix | Bluffer: generic build-system advice."
+                ),
                 area="ownership",
                 project=project.name,
                 level=2,
@@ -1231,7 +1297,9 @@ def _compile_probes_for_project(
                 question=_one_line(
                     f"{project.name} compiles, but running `{forensics.run_command}` exits with code {forensics.run_exit_code} - what is failing at runtime?"
                 ),
-                reason=_one_line(f"Probe runtime failure detected in {repo} run_output.txt."),
+                reason=_one_line(
+                    f"Runtime-failure probe ({repo}). Author expects: traces exact failing path/assertion | Bluffer: guesses generic environment issue."
+                ),
                 area="understanding",
                 project=project.name,
                 level=2,
@@ -1242,17 +1310,18 @@ def _compile_probes_for_project(
             )
         )
 
-    # Probe B (Cursor-RAG Proof Git-Diff Causal Trap): Specific deleted vs. added code lines
+    # Probe B1 (Cursor-RAG Proof Git-Diff Causal Trap): Specific deleted vs. added code lines
+    used_diff_sha: str | None = None
     if forensics.diff_hunks:
         h: DiffHunk = forensics.diff_hunks[0]
+        used_diff_sha = h.commit_sha
         sym_ok = h.enclosing_symbol and not h.enclosing_symbol.endswith(("Error", "Exception"))
         sym_part = f" in `{h.enclosing_symbol}`" if sym_ok else ""
-        code_ev = None
-        if h.exists_on_main and h.path in repo_files and repo_files[h.path]:
-            max_l = len(repo_files[h.path])
-            s_l = max(1, min(h.new_start, max_l))
-            e_l = max(s_l, min(h.new_end, max_l))
-            code_ev = vault.cite_code(repo, h.path, s_l, e_l)
+        code_ev = (
+            _safe_cite_code(vault, repo, repo_files, h.path, h.new_start, h.new_end)
+            if h.exists_on_main
+            else None
+        )
         ev = vault.filter_valid([vault.cite_commit(repo, h.commit_sha), code_ev or anchor_ev])
 
         old_ln = _pick_meaningful_diff_line(h.removed_lines)
@@ -1274,7 +1343,7 @@ def _compile_probes_for_project(
             ProbeQuestion(
                 question=_one_line(q_text),
                 reason=_one_line(
-                    f"Cursor-RAG proof git-diff causal probe on commit {h.commit_sha[:7]} ({h.path}:{h.new_start}) in {repo}."
+                    f"Git-diff causal probe ({h.commit_sha[:7]}, {h.path}:{h.new_start}). Author expects: names exact bug triggered by old line | Bluffer: paraphrases diff without root cause."
                 ),
                 area="ownership",
                 project=project.name,
@@ -1294,7 +1363,7 @@ def _compile_probes_for_project(
                     f"In {project.name}, nearly all code landed in commit {c0.sha[:7]} - in what order did you implement `{anchor_file or repo}`, and what specific bug did you hit before pushing it?"
                 ),
                 reason=_one_line(
-                    f"Fair ownership probe for single/bulk commit repo {repo} (ratio {forensics.bulk_commit_ratio})."
+                    f"Bulk-commit history probe ({repo}, ratio {forensics.bulk_commit_ratio}). Author expects: concrete build sequence & real bug | Bluffer: generic timeline."
                 ),
                 area="ownership",
                 project=project.name,
@@ -1313,7 +1382,9 @@ def _compile_probes_for_project(
                 question=_one_line(
                     f"Walk me through the code you personally wrote in `{anchor_file or repo}` for {project.name} - which part took the most debugging?"
                 ),
-                reason=_one_line(f"Probe direct code ownership in hotspot file {anchor_file or repo}."),
+                reason=_one_line(
+                    f"Ownership probe ({anchor_file or repo}). Author expects: specific internal bug & fix | Bluffer: surface feature overview."
+                ),
                 area="ownership",
                 project=project.name,
                 level=2,
@@ -1322,16 +1393,88 @@ def _compile_probes_for_project(
             )
         )
 
-    # Probe C (Level 2 Understanding): Trace execution through primary substantive symbol/file
+    # Probe B2 (Deep Code Intelligence): Multi-Commit Design Evolution
+    if forensics.commit_evolutions:
+        evo: CommitEvolution = next(
+            (e for e in forensics.commit_evolutions if e.later_sha != used_diff_sha),
+            forensics.commit_evolutions[0],
+        )
+        evo_code_ev = _safe_cite_code(vault, repo, repo_files, evo.path, 1, 30)
+        evo_evs = vault.filter_valid(
+            [vault.cite_commit(repo, evo.later_sha), vault.cite_commit(repo, evo.earlier_sha), evo_code_ev or anchor_ev]
+        )
+        probes.append(
+            ProbeQuestion(
+                question=_one_line(
+                    f"In {project.name}, `{evo.path}` evolved across {evo.touch_count} commits from {evo.earlier_sha[:7]} (`{_shorten(evo.earlier_subject, 50)}`) to {evo.later_sha[:7]} (`{_shorten(evo.later_subject, 50)}`) - what limitation in the earlier version forced that change?"
+                ),
+                reason=_one_line(
+                    f"Multi-commit evolution probe ({evo.path}, {evo.touch_count} commits). Author expects: explains why earlier design broke | Bluffer: guesses from HEAD code alone."
+                ),
+                area="ownership",
+                project=project.name,
+                level=3,
+                priority=87 + rank_bonus,
+                evidence=evo_evs,
+                probe_kind="commit_evolution",
+                ground_truth_hint=(
+                    f"{evo.path} evolved {evo.earlier_sha[:7]} ({evo.earlier_subject}) -> "
+                    f"{evo.later_sha[:7]} ({evo.later_subject}); latest edit {evo.later_summary}"
+                ),
+            )
+        )
+
+    # Probe C1 (Deep Code Intelligence): Cross-File Call-Graph Boundary Trace
+    if forensics.call_edges:
+        edge: CallEdge = forensics.call_edges[0]
+        caller_ev = _safe_cite_code(
+            vault, repo, repo_files, edge.caller_path, max(1, edge.caller_line - 2), edge.caller_line + 3
+        )
+        callee_ev = _safe_cite_code(
+            vault, repo, repo_files, edge.callee_path, edge.callee_line, edge.callee_end_line
+        )
+        call_evs = vault.filter_valid([caller_ev, callee_ev])
+        if call_evs:
+            caller_label = (
+                f"`{edge.caller_symbol}` in `{edge.caller_path}` (line {edge.caller_line})"
+                if edge.caller_symbol != "<module>"
+                else f"`{edge.caller_path}` (line {edge.caller_line})"
+            )
+            probes.append(
+                ProbeQuestion(
+                    question=_one_line(
+                        f"In {project.name}, {caller_label} calls `{edge.callee_symbol}` in `{edge.callee_path}` (lines {edge.callee_line}-{edge.callee_end_line}) - trace what state passes across those two files and what breaks if `{edge.callee_symbol}` fails or returns empty."
+                    ),
+                    reason=_one_line(
+                        f"Cross-file call-graph probe ({edge.caller_path}:{edge.caller_line} -> {edge.callee_path}:{edge.callee_line}). Author expects: traces concrete args & failure path across both files | Bluffer: echoes names without boundary logic."
+                    ),
+                    area="understanding",
+                    project=project.name,
+                    level=3,
+                    priority=88 + rank_bonus,
+                    evidence=call_evs,
+                    probe_kind="cross_file_flow",
+                    ground_truth_hint=(
+                        f"Cross-file call: {edge.caller_path}:{edge.caller_symbol}:{edge.caller_line} -> "
+                        f"{edge.callee_path}:{edge.callee_symbol}:{edge.callee_line}-{edge.callee_end_line}"
+                    ),
+                )
+            )
+
+    # Probe C2 (Level 2 Understanding): Trace execution through primary substantive symbol/file
     key_sym = _pick_key_symbol(forensics, anchor_file)
     if key_sym:
-        sym_ev = vault.filter_valid([vault.cite_code(repo, key_sym.path, key_sym.start_line, key_sym.end_line)])
+        sym_ev = vault.filter_valid(
+            [_safe_cite_code(vault, repo, repo_files, key_sym.path, key_sym.start_line, key_sym.end_line)]
+        )
         probes.append(
             ProbeQuestion(
                 question=_one_line(
                     f"In {project.name}, walk step by step through what `{key_sym.name}` in `{key_sym.path}` (lines {key_sym.start_line}-{key_sym.end_line}) does when an input arrives."
                 ),
-                reason=_one_line(f"Level 2 understanding probe anchored to {key_sym.path}:{key_sym.start_line}-{key_sym.end_line}."),
+                reason=_one_line(
+                    f"Code-trace probe ({key_sym.path}:{key_sym.start_line}-{key_sym.end_line}). Author expects: exact internal data structures & edge handling | Bluffer: generic textbook description."
+                ),
                 area="understanding",
                 project=project.name,
                 level=2,
@@ -1345,7 +1488,9 @@ def _compile_probes_for_project(
                 question=_one_line(
                     f"In {project.name}, what happens step by step from entry point to output when the program runs?"
                 ),
-                reason=_one_line(f"Level 1-2 understanding probe for {project.name}."),
+                reason=_one_line(
+                    f"End-to-end execution probe ({project.name}). Author expects: concrete flow through files | Bluffer: abstract buzzwords."
+                ),
                 area="understanding",
                 project=project.name,
                 level=2,
@@ -1357,11 +1502,10 @@ def _compile_probes_for_project(
     # Probe D1 (Anti-AI Test-Mutation Counterfactual Probe): Link core logic to test suite
     matching_test = _pick_matching_test_file(forensics, key_sym.path if key_sym else anchor_file, vault)
     if matching_test and (key_sym or anchor_file):
-        t_lines = repo_files.get(matching_test, [])
-        test_ev = vault.cite_code(repo, matching_test, 1, min(25, len(t_lines))) if t_lines else None
+        test_ev = _safe_cite_code(vault, repo, repo_files, matching_test, 1, 25)
         if key_sym:
             target_desc = f"`{key_sym.name}` in `{key_sym.path}` (lines {key_sym.start_line}-{key_sym.end_line})"
-            code_ev = vault.cite_code(repo, key_sym.path, key_sym.start_line, key_sym.end_line)
+            code_ev = _safe_cite_code(vault, repo, repo_files, key_sym.path, key_sym.start_line, key_sym.end_line)
         else:
             target_desc = f"`{anchor_file}`"
             code_ev = anchor_ev
@@ -1370,7 +1514,9 @@ def _compile_probes_for_project(
                 question=_one_line(
                     f"In {project.name}, if we removed or bypassed the main guard/branch in {target_desc}, which scenario in `{matching_test}` would fail first and what exact symptom would you observe?"
                 ),
-                reason=_one_line(f"Level 4 test-mutation counterfactual probe linking {anchor_file or repo} to {matching_test}."),
+                reason=_one_line(
+                    f"Test-mutation probe ({anchor_file or repo} -> {matching_test}). Author expects: exact failing case & runtime symptom | Bluffer: vague 'tests would fail'."
+                ),
                 area="design_reasoning",
                 project=project.name,
                 level=4,
@@ -1384,13 +1530,17 @@ def _compile_probes_for_project(
     # Probe D2 (Level 3 Design Reasoning / Anti-AI Magic Constant or Trade-off)
     if forensics.magic_constants:
         mc = forensics.magic_constants[0]
-        mc_ev = vault.filter_valid([vault.cite_code(repo, mc.path, max(1, mc.line_no - 3), mc.line_no + 3)])
+        mc_ev = vault.filter_valid(
+            [_safe_cite_code(vault, repo, repo_files, mc.path, max(1, mc.line_no - 3), mc.line_no + 3)]
+        )
         probes.append(
             ProbeQuestion(
                 question=_one_line(
                     f"In `{mc.path}` (line {mc.line_no}) of {project.name}, why did you set `{mc.name}` to `{mc.value}`, and what breaks if it is 10x larger or smaller?"
                 ),
-                reason=_one_line(f"Level 3-4 design reasoning and anti-AI quirk probe on {mc.name} in {mc.path}:{mc.line_no}."),
+                reason=_one_line(
+                    f"Magic-constant probe ({mc.path}:{mc.line_no}, {mc.name}={mc.value}). Author expects: concrete memory/perf trade-off | Bluffer: generic 'tuning constant'."
+                ),
                 area="design_reasoning",
                 project=project.name,
                 level=3,
@@ -1404,7 +1554,9 @@ def _compile_probes_for_project(
                 question=_one_line(
                     f"What was the biggest architectural trade-off you made in `{anchor_file or project.name}`, and what fails first if load or data size increases 100x?"
                 ),
-                reason=_one_line(f"Level 3-4 trade-off and scaling counterfactual probe for {project.name}."),
+                reason=_one_line(
+                    f"Trade-off & 100x scaling probe ({anchor_file or project.name}). Author expects: concrete bottleneck in actual implementation | Bluffer: generic caching/sharding buzzwords."
+                ),
                 area="design_reasoning",
                 project=project.name,
                 level=3,
@@ -1412,6 +1564,37 @@ def _compile_probes_for_project(
                 evidence=vault.filter_valid([anchor_ev]),
             )
         )
+
+    # Probe D3 (Deep Code Intelligence): Untested Core Function Blind Spot
+    if forensics.untested_symbols:
+        u: UntestedSymbol = forensics.untested_symbols[0]
+        u_ev = _safe_cite_code(vault, repo, repo_files, u.path, u.start_line, u.end_line)
+        t_ev = (
+            _safe_cite_code(vault, repo, repo_files, forensics.test_files[0], 1, 15)
+            if forensics.test_files
+            else None
+        )
+        u_evs = vault.filter_valid([u_ev, t_ev])
+        if u_evs:
+            probes.append(
+                ProbeQuestion(
+                    question=_one_line(
+                        f"In {project.name}, `{u.name}` in `{u.path}` (lines {u.start_line}-{u.end_line}) is not directly exercised by the test suite on main - what concrete edge case could break it, and what test assertion would catch it?"
+                    ),
+                    reason=_one_line(
+                        f"Untested blind-spot probe ({u.path}:{u.start_line}-{u.end_line}). Author expects: specific breaking input & assertion | Bluffer: generic 'add unit tests'."
+                    ),
+                    area="design_reasoning",
+                    project=project.name,
+                    level=4,
+                    priority=82 + rank_bonus,
+                    evidence=u_evs,
+                    probe_kind="untested_blindspot",
+                    ground_truth_hint=(
+                        f"Function `{u.name}` ({u.path}:{u.start_line}-{u.end_line}, {u.span_lines} lines) has no direct reference in repo test files."
+                    ),
+                )
+            )
 
     # Probe E (Level 4 Job Fit): Map to top matched or uncovered JD requirement
     if jd_reqs:
@@ -1423,7 +1606,9 @@ def _compile_probes_for_project(
                 question=_one_line(
                     f"The role requires `{_shorten(best_req.text, 110)}` - how does {project.name} demonstrate this, or how would you extend `{anchor_file or repo}` to satisfy it?"
                 ),
-                reason=_one_line(f"Job-fit Level 3-4 probe mapping {project.name} to concrete JD requirement."),
+                reason=_one_line(
+                    f"Job-fit probe ({project.name} -> JD req). Author expects: concrete code mapping & extension plan | Bluffer: buzzword restatement."
+                ),
                 area="job_fit",
                 project=project.name,
                 level=4,
@@ -1432,6 +1617,33 @@ def _compile_probes_for_project(
                 target_requirement=best_req.text,
             )
         )
+
+    # Probe F (Anti-AI Negative-Invariant Sycophancy Check): Fair false-premise verification
+    if forensics.false_premise_anchors:
+        fp: FalsePremiseAnchor = forensics.false_premise_anchors[0]
+        fp_ev = _safe_cite_code(vault, repo, repo_files, fp.anchor_path, fp.start_line, fp.end_line)
+        fp_evs = vault.filter_valid([fp_ev or anchor_ev])
+        if fp_evs:
+            probes.append(
+                ProbeQuestion(
+                    question=_one_line(
+                        f"In {project.name} (`{fp.anchor_path}`), does the implementation rely on a {fp.false_premise_tech} to prevent state corruption, or how is that actually handled on main?"
+                    ),
+                    reason=_one_line(
+                        f"Negative-invariant sycophancy check ({fp.anchor_path}). Author expects: clarifies {fp.actual_reality} | Bluffer: agrees with absent {fp.false_premise_tech}."
+                    ),
+                    area="ownership",
+                    project=project.name,
+                    level=3,
+                    priority=81 + rank_bonus,
+                    evidence=fp_evs,
+                    probe_kind="false_premise_trap",
+                    ground_truth_hint=(
+                        f"Negative invariant on main ({fp.anchor_path}): {fp.actual_reality}. "
+                        f"Absent from repo: {fp.false_premise_tech}."
+                    ),
+                )
+            )
 
     return probes
 
@@ -1541,7 +1753,9 @@ def build_brief_and_plan(
                     question=_one_line(
                         f"This role requires `{_shorten(req.text, 115)}` - since it is not directly visible in your repos, how would you design and test it?"
                     ),
-                    reason=_one_line("Cover concrete JD requirement not directly demonstrated in linked repos."),
+                    reason=_one_line(
+                        "Uncovered JD requirement probe. Author expects: concrete architecture & verification plan | Bluffer: generic textbook overview."
+                    ),
                     area="job_fit",
                     project=top_proj_name,
                     level=3,
@@ -1559,15 +1773,15 @@ def build_brief_and_plan(
         if p.repo and forensics_by_repo.get(p.repo) and forensics_by_repo[p.repo].build_status != "success"
     ]
     ownership_focus = (
-        f"Verify build failure diagnosis in {', '.join(failing_repos)} and probe commit-history bugs across all {len(projects)} projects."
+        f"Verify build failure diagnosis in {', '.join(failing_repos)}, multi-commit evolutions, and negative-invariant checks across all {len(projects)} projects."
         if failing_repos
-        else f"Verify direct code ownership via commit diffs, bug fixes, and hotspot files starting with {top_p}."
+        else f"Verify direct code ownership via commit diffs, multi-commit evolutions, and negative-invariant checks starting with {top_p}."
     )
 
     plan = [
         {"area": "ownership", "focus": ownership_focus},
-        {"area": "understanding", "focus": f"Trace core execution paths and key functions in {top_p} and secondary projects."},
-        {"area": "design_reasoning", "focus": "Probe concrete trade-offs, test mutations, hardcoded constants, and 100x scaling failure modes."},
+        {"area": "understanding", "focus": f"Trace cross-file call flows and core execution paths in {top_p} and secondary projects."},
+        {"area": "design_reasoning", "focus": "Probe concrete trade-offs, test mutations, untested blind spots, and 100x scaling failure modes."},
         {"area": "job_fit", "focus": f"Assess candidate depth across all {len(jd_reqs)} concrete job description requirements."},
     ]
 
@@ -1575,7 +1789,7 @@ def build_brief_and_plan(
     summary = (
         f"Analyzed {len(projects)} resume project(s) against {len(jd_reqs)} JD requirement(s), "
         f"ranked by JD relevance (top project: {top_p}).{failed_note} "
-        f"Pre-compiled {len(all_probes)} evidence-grounded anti-AI probes covering ownership, understanding, design reasoning, and job fit."
+        f"Pre-compiled {len(all_probes)} evidence-grounded anti-AI probes covering call graphs, commit evolution, untested blind spots, and job fit."
     )
 
     brief = {
