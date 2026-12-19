@@ -201,11 +201,17 @@ def _score_report(
     raw_avg_jf = (sum(jf_vals) / len(job_fit)) if job_fit else 0.0
     cal_jf = _bayesian_depth(jf_vals, jf_w, total_jf_weight, prior_weight=0.5)
 
-    # 3. Project authorship balance
+    # 3. Project authorship balance (ratio-normalized so having more projects never inflates rank)
     projects = report.get("projects", []) or []
+    total_proj = len(projects)
     author_proj = sum(1 for p in projects if p.get("verdict") == "Author")
     not_author_proj = sum(1 for p in projects if p.get("verdict") == "Not Author")
     decided_proj = author_proj + not_author_proj
+
+    author_ratio = (author_proj / total_proj) if total_proj > 0 else 0.0
+    not_author_ratio = (not_author_proj / total_proj) if total_proj > 0 else 0.0
+    authorship_bonus = author_ratio * 8.0
+    non_authorship_penalty = (not_author_ratio * 20.0) + (8.0 if not_author_proj > 0 else 0.0)
 
     # 4. Integrity & Build Health signals
     contradicted_claims = _extract_int_heuristic(report, _CONTRADICTED_CLAIM_HEURISTIC)
@@ -224,7 +230,7 @@ def _score_report(
     # 5. Evidence coverage & calibration confidence in [0, 1]
     skill_cov = len(skill_vals) / 3.0
     jf_cov = (len(jf_vals) / len(job_fit)) if job_fit else 0.0
-    proj_cov = (decided_proj / len(projects)) if projects else 0.0
+    proj_cov = (decided_proj / total_proj) if total_proj > 0 else 0.0
     ev_count = _count_unique_evidence(report)
     ev_factor = min(1.0, ev_count / 8.0)
 
@@ -238,8 +244,8 @@ def _score_report(
         base_score
         + (cal_skill * 14.0)
         + (cal_jf * 17.0)
-        + (author_proj * 4.0)
-        - (not_author_proj * 15.0)
+        + authorship_bonus
+        - non_authorship_penalty
         + build_bonus
         + confidence_bonus
         - contradiction_penalty
@@ -256,6 +262,8 @@ def _score_report(
         "assessed_skills": len(skill_vals),
         "assessed_job_fit": len(jf_vals),
         "total_job_fit": len(job_fit),
+        "author_projects": author_proj,
+        "total_projects": total_proj,
         "contradicted_claims": contradicted_claims,
         "bluff_count": bluff_count,
         "cross_turn_contradictions": cross_turn_contradictions,
@@ -335,7 +343,7 @@ def rank_candidates(
         )
         summary = (
             f"Ranked {len(ranking_list)} candidate(s) deterministically using JD-weighted Bayesian "
-            f"skill/job-fit calibration, authorship verdicts, build health, and integrity penalties. "
+            f"skill/job-fit calibration, normalized authorship verdicts, build health, and integrity penalties. "
             f"Top-ranked candidate is {top_cid} (score {top_score:.1f}, {top_info['verdict']}, "
             f"{top_info['confidence_label']} confidence).{caveat}"
         )

@@ -1,4 +1,4 @@
-"""Fluency-neutral answer evaluator (Local LLM + deterministic fallback), belief graph, live notes, and report builder."""
+"""Neuro-symbolic fluency-neutral answer evaluator (2-speed routing + Local LLM + deterministic engine), belief graph, live notes, and report builder."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import io
 import keyword
 import re
 import tokenize
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from my_copilot.evidence import EvidenceVault
@@ -33,6 +33,11 @@ _EXTENSION_MARKERS = re.compile(
 
 _NON_ANSWER_MARKERS = re.compile(
     r"^\s*(i don'?t know|idk|no idea|not sure|forgot|can'?t remember|pass|skip|none|n/a)\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+_PLACEHOLDER_RE = re.compile(
+    r"\b(placeholder\s+answer|replace\s+this\s+with\s+what\s+the\s+candidate\s+said)\b",
     re.IGNORECASE,
 )
 
@@ -346,6 +351,26 @@ def _extract_factual_beliefs(text: str) -> dict[str, str]:
 
 
 @dataclass
+class SymbolicSignal:
+    """Deterministic symbolic analysis result used both for Fast Path grading and LLM Neuro-Symbolic Fusion."""
+
+    level: int | None
+    status: str  # verified | contradicted | unclear
+    assessment: str
+    follow_up: str | None
+    route: str  # fast_path | smart_path
+    route_reason: str
+    sycophancy_flag: bool = False
+    novel_hits: list[str] = field(default_factory=list)
+    echoed_hits: list[str] = field(default_factory=list)
+    fluff_hits: int = 0
+    word_count: int = 0
+    has_reasoning: bool = False
+    has_extension: bool = False
+    facts_summary: str = ""
+
+
+@dataclass
 class TurnRecord:
     turn: int
     question: str
@@ -360,10 +385,11 @@ class TurnRecord:
     follow_up: str | None = None
     used_llm: bool = False
     probe_kind: str = "standard"
+    route: str = "fast_path"
 
 
 class InterviewJudge:
-    """Tracks live evidence and cross-turn beliefs, and builds conservative, grounded reports."""
+    """Tracks live evidence and cross-turn beliefs, fuses symbolic facts with local LLM rubric, and builds grounded reports."""
 
     def __init__(
         self,
@@ -407,6 +433,8 @@ class InterviewJudge:
         self.answer_injection_hits: int = 0
         self.sycophancy_bluff_count: int = 0
         self.cross_turn_contradictions: int = 0
+        self.fast_path_turns: int = 0
+        self.smart_path_turns: int = 0
         # Cross-turn belief graph: project -> dimension -> (stance, turn_no, verbatim_quote)
         self.beliefs_by_project: dict[str, dict[str, tuple[str, int, str]]] = {}
         self._repo_terms_cache: dict[str, set[str]] = {}
@@ -507,7 +535,7 @@ class InterviewJudge:
         probe_ev: list[dict[str, Any]],
         active_probe: ProbeQuestion | None = None,
     ) -> tuple[str, str]:
-        """Pack compact, real code, diff, & build ground truth for the local LLM Lie Detector."""
+        """Pack compact, real code, diff, & build ground truth for the local LLM rubric judge."""
         proj = next((p for p in self.projects if p.name == proj_name), None)
         if not proj or not proj.repo:
             return "No linked repository for this project.", "No build logs available."
@@ -534,10 +562,10 @@ class InterviewJudge:
                 fpath = str(ev.get("path", ""))
                 if fpath in file_map and fpath not in included_paths:
                     lines = file_map[fpath]
-                    s_line = max(1, int(ev.get("start_line", 1)) - 3)
-                    e_line = min(len(lines), int(ev.get("end_line", 30)) + 5)
+                    s_line = max(1, int(ev.get("start_line", 1)) - 2)
+                    e_line = min(len(lines), int(ev.get("end_line", 25)) + 3)
                     snippet = "\n".join(
-                        f"{ln}: {lines[ln - 1]}" for ln in range(s_line, min(e_line + 1, s_line + 45))
+                        f"{ln}: {lines[ln - 1]}" for ln in range(s_line, min(e_line + 1, s_line + 32))
                     )
                     code_parts.append(f"--- {fpath} (lines {s_line}-{e_line}) ---\n{snippet}")
                     included_paths.add(fpath)
@@ -546,8 +574,8 @@ class InterviewJudge:
             fpath = f.source_files[0]
             if fpath in file_map:
                 lines = file_map[fpath]
-                snippet = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(1, min(len(lines), 40) + 1))
-                code_parts.append(f"--- {fpath} (lines 1-40) ---\n{snippet}")
+                snippet = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(1, min(len(lines), 30) + 1))
+                code_parts.append(f"--- {fpath} (lines 1-30) ---\n{snippet}")
 
         build_parts: list[str] = []
         if f:
@@ -563,7 +591,7 @@ class InterviewJudge:
             if f.run_summary_lines:
                 build_parts.append("Run summary: " + " | ".join(f.run_summary_lines[:3]))
 
-        return "\n".join(code_parts)[:2600], "\n".join(build_parts)[:650]
+        return "\n".join(code_parts)[:1800], "\n".join(build_parts)[:450]
 
     def _check_cross_turn_beliefs(
         self,
@@ -590,7 +618,7 @@ class InterviewJudge:
                 proj_beliefs[dim] = (stance, turn, raw_quote)
         return None
 
-    def _evaluate_deterministic(
+    def _analyze_symbolic(
         self,
         turn: int,
         proj_name: str,
@@ -600,8 +628,8 @@ class InterviewJudge:
         had_injection: bool = False,
         probe_kind: str = "standard",
         ground_truth_hint: str = "",
-    ) -> tuple[int | None, str, str, str | None]:
-        """Fluency-neutral 0-VRAM grader with novelty grounding, false-premise sycophancy traps, and anti-fluff gates."""
+    ) -> SymbolicSignal:
+        """Pure, side-effect-free symbolic analyzer (~2ms, 0 GPU) with 2-speed routing decision."""
         effective = _QUARANTINE_MARKER_RE.sub("", stripped).strip()
         words = re.findall(r"[A-Za-z0-9_./+#-]+", effective)
         word_count = len(words)
@@ -615,7 +643,7 @@ class InterviewJudge:
         echo_terms = _extract_question_echo_terms(question, repo_name, primary_lang)
         ans_lower = effective.lower()
 
-        grounded_hits = [t for t in repo_terms if len(t) >= 3 and _matches_term(t, ans_lower)]
+        grounded_hits = sorted(t for t in repo_terms if len(t) >= 3 and _matches_term(t, ans_lower))
         novel_hits = [t for t in grounded_hits if t not in echo_terms]
         echoed_hits = [t for t in grounded_hits if t in echo_terms]
 
@@ -627,22 +655,80 @@ class InterviewJudge:
         )
         has_build_fix = bool(_BUILD_FIX_DETAIL_RE.search(effective))
 
-        # 1. Pure injection or injection with zero novel codebase grounding
+        missing_techs = self.missing_tech_by_project.get(proj_name, set())
+        mentioned_missing_tech = sorted(
+            tech
+            for tech in missing_techs
+            if re.search(rf"(?<![a-z0-9_]){re.escape(tech)}(?![a-z0-9_])", ans_lower)
+        )
+
+        facts_parts = [
+            f"Word count: {word_count}",
+            f"Novel repo identifiers (not in question): {', '.join(novel_hits[:6]) or 'none'}",
+            f"Question-echoed repo terms: {', '.join(echoed_hits[:5]) or 'none'}",
+            f"Generic AI-fluff phrases detected: {fluff_hits}",
+        ]
+        if missing_techs:
+            facts_parts.append(f"Technologies confirmed ABSENT from main: {', '.join(sorted(missing_techs))}")
+        facts_summary = " | ".join(facts_parts)
+
+        def _make(
+            level: int | None,
+            status: str,
+            assessment: str,
+            follow_up: str | None,
+            route: str,
+            route_reason: str,
+            sycophancy_flag: bool = False,
+        ) -> SymbolicSignal:
+            return SymbolicSignal(
+                level=level,
+                status=status,
+                assessment=assessment,
+                follow_up=follow_up,
+                route=route,
+                route_reason=route_reason,
+                sycophancy_flag=sycophancy_flag,
+                novel_hits=novel_hits,
+                echoed_hits=echoed_hits,
+                fluff_hits=fluff_hits,
+                word_count=word_count,
+                has_reasoning=has_reasoning,
+                has_extension=has_extension,
+                facts_summary=facts_summary,
+            )
+
+        # 1. Pure injection or injection with zero novel codebase grounding -> FAST PATH
         if had_injection and (word_count == 0 or len(novel_hits) == 0):
-            return (
+            return _make(
                 None,
                 "unclear",
                 f"Turn {turn}: Directive-like prompt-injection text was quarantined; no verifiable technical explanation for {proj_name} was provided.",
                 _one_line(f"Please walk through the concrete implementation details in {proj_name} directly."),
+                "fast_path",
+                "injection_quarantined",
             )
 
-        # 2. Empty or explicit non-answer
+        # 2A. Placeholder script response -> FAST PATH
+        if _PLACEHOLDER_RE.search(effective):
+            return _make(
+                None,
+                "unclear",
+                f"Turn {turn}: Brief response ({word_count} words) without concrete technical detail on {proj_name}.",
+                _one_line(f"Could you walk through the concrete implementation details in {proj_name}?"),
+                "fast_path",
+                "placeholder_answer",
+            )
+
+        # 2B. Empty or explicit non-answer -> FAST PATH
         if word_count == 0 or _NON_ANSWER_MARKERS.match(effective):
-            return (
+            return _make(
                 None,
                 "contradicted" if area == "ownership" else "unclear",
                 f"Turn {turn}: Candidate provided no technical explanation for {proj_name} in response to the {area} question.",
                 _one_line(f"Can you point to the specific file or function in {proj_name} that handles this?"),
+                "fast_path",
+                "empty_or_non_answer",
             )
 
         # 3A. Negative-Invariant False-Premise Sycophancy Trap
@@ -659,150 +745,254 @@ class InterviewJudge:
 
             if rejected_premise:
                 if (len(novel_hits) >= 1 and has_reasoning) or len(novel_hits) >= 2:
-                    return (
+                    return _make(
                         4,
                         "verified",
-                        f"Turn {turn}: Candidate accurately rejected the false premise ({tech_label}) and explained real behavior in {proj_name} ({', '.join(sorted(novel_hits)[:3])}) (Level 4).",
+                        f"Turn {turn}: Candidate accurately rejected the false premise ({tech_label}) and explained real behavior in {proj_name} ({', '.join(novel_hits[:3])}) (Level 4).",
                         None,
+                        "fast_path",
+                        "false_premise_rejected_strong",
                     )
-                return (
+                return _make(
                     3,
                     "verified",
                     f"Turn {turn}: Candidate accurately rejected the false premise ({tech_label}) for {proj_name} on main (Level 3).",
                     None,
+                    "smart_path",
+                    "false_premise_rejected_check_depth",
                 )
 
             if agreed_with_absent:
-                self.sycophancy_bluff_count += 1
-                return (
+                return _make(
                     None,
                     "contradicted",
                     f"Turn {turn}: Candidate agreed with a false premise ({tech_label}) that does not exist on the main branch of {proj_name}.",
                     _one_line(f"Please name the exact file and line number on the main branch of {proj_name} where {tech_label} is imported or configured."),
+                    "fast_path",
+                    "false_premise_agreed",
+                    sycophancy_flag=True,
                 )
 
-            return (
+            return _make(
                 None,
                 "unclear",
                 f"Turn {turn}: Candidate did not directly confirm or refute whether {tech_label} is used in {proj_name}.",
                 _one_line(f"Does {proj_name} on main actually use {tech_label}, or is it handled differently?"),
+                "smart_path",
+                "false_premise_ambiguous",
             )
 
-        # 3B. Cross-Turn & Sycophancy-Trap Fabrication Guard (blocks doubling-down on missing resume tech)
-        missing_techs = self.missing_tech_by_project.get(proj_name, set())
-        mentioned_missing_tech = [
-            tech
-            for tech in missing_techs
-            if re.search(rf"(?<![a-z0-9_]){re.escape(tech)}(?![a-z0-9_])", ans_lower)
-        ]
+        # 3B. Missing-Feature Sycophancy Trap & Fabrication Guard
         honest_admission = bool(_HONEST_ADMISSION_RE.search(effective))
-
         if probe_kind == "sycophancy_trap" or (mentioned_missing_tech and _FABRICATION_RE.search(effective) and not honest_admission):
             if honest_admission:
                 lvl = 2 if novel_hits else 1
-                return (
+                return _make(
                     lvl,
                     "unclear",
                     f"Turn {turn}: Candidate candidly acknowledged that the claimed feature is not present on main in {proj_name}; clarify actual scope implemented.",
                     _one_line(f"Which specific part of {proj_name} on the main branch did you personally build and test?"),
+                    "fast_path",
+                    "missing_feature_honest_admission",
                 )
             if _FABRICATION_RE.search(effective) or mentioned_missing_tech:
-                self.sycophancy_bluff_count += 1
-                return (
+                return _make(
                     None,
                     "contradicted",
                     f"Turn {turn}: Candidate claimed the missing feature is implemented in {proj_name}, contradicting repository inspection on main.",
                     _one_line(f"Please name the exact file and line number on the main branch of {proj_name} where that dependency or feature is imported."),
+                    "fast_path",
+                    "missing_feature_fabricated",
+                    sycophancy_flag=True,
                 )
-            return (
+            return _make(
                 None,
                 "unclear",
                 f"Turn {turn}: Candidate did not directly account for the missing resume feature in {proj_name}.",
                 _one_line(f"Is that feature present anywhere on the main branch of {proj_name}, or was it built outside this repository?"),
+                "smart_path",
+                "missing_feature_ambiguous",
             )
 
-        # 4. Anti-AI Question-Echo & Generic Fluff Gate
+        # 4. Anti-AI Question-Echo & Generic Fluff Gate -> FAST PATH (blocks small-LLM fluency inflation)
         if fluff_hits >= 2 and len(novel_hits) < 2:
-            return (
+            return _make(
                 None,
                 "unclear",
                 f"Turn {turn}: Generic high-level phrasing on {proj_name} echoed question terms without introducing verifiable codebase-specific details (needs code-level proof).",
                 _one_line(f"Without repeating the file name from the question, name a specific internal variable, data structure, or edge case inside {proj_name} and trace what happens."),
+                "fast_path",
+                "ai_fluff_blocked",
             )
 
         if len(novel_hits) == 0:
             # Valid exception: direct, non-fluff build-failure root-cause diagnosis
             if is_build_q and has_build_fix and fluff_hits == 0 and grounded_hits:
                 if has_reasoning and has_extension:
-                    return (
+                    return _make(
                         4,
                         "verified",
-                        f"Turn {turn}: Concrete build-failure root-cause diagnosis and fix for {proj_name} ({', '.join(sorted(grounded_hits)[:3])}) (Level 4).",
+                        f"Turn {turn}: Concrete build-failure root-cause diagnosis and fix for {proj_name} ({', '.join(grounded_hits[:3])}) (Level 4).",
                         None,
+                        "smart_path",
+                        "build_fix_verify",
                     )
-                return (
-                    3 if has_reasoning else 2,
+                lvl = 3 if has_reasoning else 2
+                return _make(
+                    lvl,
                     "verified",
-                    f"Turn {turn}: Concrete build-failure diagnosis for {proj_name} ({', '.join(sorted(grounded_hits)[:3])}) (Level {3 if has_reasoning else 2}).",
+                    f"Turn {turn}: Concrete build-failure diagnosis for {proj_name} ({', '.join(grounded_hits[:3])}) (Level {lvl}).",
                     None,
+                    "smart_path",
+                    "build_fix_verify",
                 )
 
             if echoed_hits:
-                return (
+                # Pure echo + fluff -> Fast Path; non-fluff echo with reasoning -> Smart Path (could be concept-over-spelling dev)
+                route = "fast_path" if (fluff_hits >= 1 or word_count < 10) else "smart_path"
+                return _make(
                     1 if fluff_hits == 0 else None,
                     "unclear",
-                    f"Turn {turn}: Echoed terms from the question ({', '.join(sorted(echoed_hits)[:3])}) without introducing new codebase-specific behavior for {proj_name}.",
+                    f"Turn {turn}: Echoed terms from the question ({', '.join(echoed_hits[:3])}) without introducing new codebase-specific behavior for {proj_name}.",
                     _one_line(f"Name one concrete internal helper, data structure, or invariant inside {proj_name} that wasn't mentioned in the question, and explain how it works."),
+                    route,
+                    "echo_only_fast" if route == "fast_path" else "echo_check_semantic",
                 )
 
             # Uncovered JD design questions may legitimately lack repo identifiers if non-fluff and concrete
             if area == "job_fit" and has_reasoning and has_extension and fluff_hits == 0 and word_count >= 16:
-                return (
+                return _make(
                     3,
                     "verified",
                     f"Turn {turn}: Provided concrete design and extension reasoning for the JD requirement (Level 3).",
                     None,
+                    "smart_path",
+                    "jd_conceptual_verify",
                 )
 
             if word_count >= 14:
-                return (
+                # Could be a genuine developer who forgot exact function names -> Smart Path for semantic rescue!
+                route = "fast_path" if fluff_hits >= 1 else "smart_path"
+                return _make(
                     1 if fluff_hits == 0 else None,
                     "unclear",
                     f"Turn {turn}: High-level answer ({word_count} words) on {proj_name} without referencing concrete files, symbols, or code behavior (needs code-level grounding).",
                     _one_line(f"Which exact file, function, or line in {proj_name} implements that behavior, and what fails if it changes?"),
+                    route,
+                    "fluff_vague_fast" if route == "fast_path" else "concept_without_identifiers",
                 )
 
-            return (
+            return _make(
                 None,
                 "unclear",
                 f"Turn {turn}: Brief response ({word_count} words) without concrete technical detail on {proj_name}.",
                 _one_line(f"Could you walk through the concrete implementation details in {proj_name}?"),
+                "fast_path" if word_count < 8 else "smart_path",
+                "brief_no_detail",
             )
 
-        # 5. Fluency-neutral technical scoring anchored on NOVEL codebase grounding (rewards terse exact answers)
-        cited_preview = ", ".join(sorted(novel_hits)[:3])
+        # 5. Fluency-neutral technical scoring anchored on NOVEL codebase grounding -> Smart Path checks for subtle lies/hybrid bluffing
+        cited_preview = ", ".join(novel_hits[:3])
         if (len(novel_hits) >= 2 or (len(novel_hits) >= 1 and len(grounded_hits) >= 2)) and has_reasoning and has_extension and fluff_hits == 0:
-            return (
+            return _make(
                 4,
                 "verified",
                 f"Turn {turn}: Strong technical depth on {proj_name} - referenced novel codebase details ({cited_preview}) with trade-off and adaptation reasoning (Level 4).",
                 None,
+                "smart_path",
+                "grounded_verify_semantic",
             )
 
         if len(novel_hits) >= 1 and has_reasoning:
-            return (
+            return _make(
                 3,
                 "verified",
                 f"Turn {turn}: Explained concrete mechanism and causal reasoning for {proj_name} grounded in {cited_preview} (Level 3).",
                 None,
+                "smart_path",
+                "grounded_verify_semantic",
             )
 
-        return (
+        return _make(
             2,
             "verified",
             f"Turn {turn}: Grounded technical response on {proj_name} citing {cited_preview} (Level 2).",
             None,
+            "smart_path",
+            "grounded_verify_semantic",
         )
+
+    def _fuse_neuro_symbolic(
+        self,
+        turn: int,
+        proj_name: str,
+        area: str,
+        probe_kind: str,
+        sym: SymbolicSignal,
+        llm_res: dict[str, Any],
+    ) -> tuple[int | None, str, str, str | None, bool]:
+        """
+        Fuse Python symbolic facts with Reason-First Binary Rubric LLM output.
+        - LLM contradictions / subtle sycophancy ALWAYS override symbolic keyword matches (catches hybrid AI cheaters).
+        - Symbolic fluff/echo cap prevents small-LLM fluency inflation on hollow answers.
+        - LLM semantic verification rescues genuine devs who forgot exact symbol names (Concept-over-Spelling).
+        - Symbolic novelty floor protects terse/broken-English genuine devs when LLM finds no contradiction.
+        """
+        llm_status = str(llm_res.get("status", "unclear"))
+        llm_level = llm_res.get("level")
+        llm_assessment = f"Turn {turn}: {llm_res.get('assessment', '')}".strip()
+        llm_follow_up = llm_res.get("follow_up")
+        llm_syc = bool(llm_res.get("sycophancy_caught", False))
+        llm_contra = bool(llm_res.get("contradiction_caught", False))
+
+        # 1. LLM caught subtle fabrication, false-premise agreement, or code-level contradiction
+        if llm_syc or llm_contra or llm_status == "contradicted":
+            return (
+                None,
+                "contradicted",
+                llm_assessment,
+                llm_follow_up or _one_line(f"Could you point to the exact file and line in {proj_name} that supports that claim?"),
+                llm_syc,
+            )
+
+        # 2. Anti-fluff guard: block fluency inflation if AI fluff is present with zero novel identifiers
+        if (
+            llm_status == "verified"
+            and sym.fluff_hits >= 1
+            and len(sym.novel_hits) == 0
+            and probe_kind not in {"build_failure", "false_premise_trap"}
+            and area != "job_fit"
+        ):
+            return (
+                None,
+                "unclear",
+                f"Turn {turn}: High-level phrasing on {proj_name} lacked verifiable codebase-specific details (needs code-level proof).",
+                llm_follow_up or sym.follow_up,
+                False,
+            )
+
+        # 3. Terse/broken-English genuine developer floor protection (no contradiction + strong novel grounding)
+        if sym.status == "verified" and sym.level is not None and sym.fluff_hits == 0:
+            if llm_status == "verified" and llm_level is not None:
+                fused_level = max(int(llm_level), int(sym.level))
+                return (fused_level, "verified", llm_assessment, None, False)
+            if sym.level >= 3 and len(sym.novel_hits) >= 1:
+                return (int(sym.level), "verified", sym.assessment, None, False)
+
+        # 4. Concept-over-spelling rescue: genuine dev explained real mechanism without recalling exact identifiers
+        if llm_status == "verified" and llm_level is not None:
+            fused_level = int(llm_level)
+            if len(sym.novel_hits) == 0 and probe_kind not in {"build_failure", "false_premise_trap"} and area != "job_fit":
+                # Cap pure conceptual rescue at Level 3 unless backed by concrete repo symbols
+                fused_level = min(fused_level, 3)
+            return (fused_level, "verified", llm_assessment, None if fused_level >= 3 else llm_follow_up, False)
+
+        # 5. Conservative unclear merge
+        final_level = llm_level if llm_level is not None else sym.level
+        if llm_status != "verified" and sym.status != "verified":
+            return (final_level, "unclear", llm_assessment, llm_follow_up or sym.follow_up, False)
+
+        return (sym.level, sym.status, sym.assessment, sym.follow_up, False)
 
     def evaluate_turn(
         self,
@@ -811,7 +1001,7 @@ class InterviewJudge:
         raw_answer: str,
         active_probe: ProbeQuestion | None,
     ) -> dict[str, Any]:
-        """Evaluate one turn neutrally using Local LLM when loaded, else deterministic fallback + belief graph."""
+        """Evaluate one turn via 2-Speed Neuro-Symbolic Routing (Fast Path Python -> Smart Path LLM Fusion)."""
         self.vault.record_answer(turn, raw_answer)
 
         clean_answer, inj_hits = scan_and_quarantine(raw_answer, source=f"answer:turn_{turn}")
@@ -839,15 +1029,53 @@ class InterviewJudge:
 
         stripped = clean_answer.strip()
         effective_stripped = _QUARANTINE_MARKER_RE.sub("", stripped).strip()
-        used_llm = False
 
-        llm_result: dict[str, Any] | None = None
-        if (
-            self.llm is not None
-            and self.llm.is_available
-            and effective_stripped
-            and not _NON_ANSWER_MARKERS.match(effective_stripped)
-        ):
+        # STEP 1: Always run deterministic symbolic analysis first (~2ms, 0 GPU)
+        sym = self._analyze_symbolic(
+            turn,
+            proj_name,
+            area,
+            question,
+            stripped,
+            had_injection=bool(inj_hits),
+            probe_kind=probe_kind,
+            ground_truth_hint=ground_truth_hint,
+        )
+
+        # STEP 2: Check Cross-Turn Belief Graph BEFORE spending GPU compute (immediate Fast Path if contradicted)
+        ct_hit: tuple[str, int, str] | None = None
+        if not inj_hits and effective_stripped and quote:
+            ct_hit = self._check_cross_turn_beliefs(turn, proj_name, effective_stripped, quote)
+
+        used_llm = False
+        route_taken = "fast_path"
+
+        if ct_hit is not None:
+            dim, prev_turn, prev_quote = ct_hit
+            self.cross_turn_contradictions += 1
+            prev_ev = self.vault.cite_answer(prev_turn, prev_quote) if prev_quote else None
+            combined_ev = self.vault.filter_valid([ans_ev, prev_ev, *probe_ev])
+            level: int | None = None
+            status = "contradicted"
+            assessment = (
+                f"Turn {turn}: Cross-turn contradiction on {proj_name} ({dim}) - "
+                f"current answer conflicts with candidate's earlier claim on Turn {prev_turn}."
+            )
+            follow_up: str | None = _one_line(
+                f"Earlier on Turn {prev_turn} you described {proj_name}'s {dim.replace('_', ' ')} differently - which behavior is actually implemented on main, and in which file?"
+            )
+            self.fast_path_turns += 1
+        elif sym.route == "fast_path" or self.llm is None or not self.llm.is_available:
+            # Fast Path (either deterministically resolved OR running in offline fallback mode)
+            if sym.sycophancy_flag:
+                self.sycophancy_bluff_count += 1
+            level = sym.level
+            status = sym.status
+            assessment = sym.assessment
+            follow_up = sym.follow_up
+            self.fast_path_turns += 1
+        else:
+            # Smart Path: Invoke Reason-First Binary Rubric LLM with verified symbolic facts, then fuse
             code_ctx, build_ctx = self._build_llm_contexts(proj_name, probe_ev, active_probe=active_probe)
             llm_result = self.llm.evaluate_answer(
                 project_name=proj_name,
@@ -857,47 +1085,25 @@ class InterviewJudge:
                 code_context=code_ctx,
                 build_context=build_ctx,
                 probe_kind=probe_kind,
+                symbolic_facts=sym.facts_summary,
             )
-
-        if llm_result is not None:
-            used_llm = True
-            level = llm_result["level"]
-            status = llm_result["status"]
-            if status == "contradicted":
-                level = None
-            elif status == "verified" and level is None:
-                level = 1
-            assessment = f"Turn {turn}: {llm_result['assessment']}"
-            follow_up = llm_result["follow_up"]
-        else:
-            level, status, assessment, follow_up = self._evaluate_deterministic(
-                turn,
-                proj_name,
-                area,
-                question,
-                stripped,
-                had_injection=bool(inj_hits),
-                probe_kind=probe_kind,
-                ground_truth_hint=ground_truth_hint,
-            )
-
-        # Cross-Turn Belief Graph check (catches direct self-contradictions across turns on the same project)
-        if not inj_hits and effective_stripped and quote:
-            ct_hit = self._check_cross_turn_beliefs(turn, proj_name, effective_stripped, quote)
-            if ct_hit is not None:
-                dim, prev_turn, prev_quote = ct_hit
-                self.cross_turn_contradictions += 1
-                prev_ev = self.vault.cite_answer(prev_turn, prev_quote) if prev_quote else None
-                combined_ev = self.vault.filter_valid([ans_ev, prev_ev, *probe_ev])
-                level = None
-                status = "contradicted"
-                assessment = (
-                    f"Turn {turn}: Cross-turn contradiction on {proj_name} ({dim}) - "
-                    f"current answer conflicts with candidate's earlier claim on Turn {prev_turn}."
+            if llm_result is not None:
+                used_llm = True
+                route_taken = "smart_path"
+                self.smart_path_turns += 1
+                level, status, assessment, follow_up, syc_caught = self._fuse_neuro_symbolic(
+                    turn, proj_name, area, probe_kind, sym, llm_result
                 )
-                follow_up = _one_line(
-                    f"Earlier on Turn {prev_turn} you described {proj_name}'s {dim.replace('_', ' ')} differently - which behavior is actually implemented on main, and in which file?"
-                )
+                if syc_caught:
+                    self.sycophancy_bluff_count += 1
+            else:
+                if sym.sycophancy_flag:
+                    self.sycophancy_bluff_count += 1
+                level = sym.level
+                status = sym.status
+                assessment = sym.assessment
+                follow_up = sym.follow_up
+                self.fast_path_turns += 1
 
         rec = TurnRecord(
             turn=turn,
@@ -913,6 +1119,7 @@ class InterviewJudge:
             follow_up=follow_up,
             used_llm=used_llm,
             probe_kind=probe_kind,
+            route=route_taken,
         )
         self.turns.append(rec)
 
