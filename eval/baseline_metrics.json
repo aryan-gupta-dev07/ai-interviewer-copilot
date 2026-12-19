@@ -20,8 +20,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 14.44,
-      "total_ms": 1683.8,
+      "avg_turn_ms": 13.31,
+      "total_ms": 2419.3,
       "passed": true,
       "failures": []
     },
@@ -39,8 +39,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 1.65,
-      "total_ms": 1148.1,
+      "avg_turn_ms": 3.13,
+      "total_ms": 1336.3,
       "passed": true,
       "failures": []
     },
@@ -59,8 +59,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 5.37,
-      "total_ms": 1274.2,
+      "avg_turn_ms": 3.79,
+      "total_ms": 1393.9,
       "passed": true,
       "failures": []
     },
@@ -79,8 +79,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 2,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 11.57,
-      "total_ms": 1421.0,
+      "avg_turn_ms": 8.39,
+      "total_ms": 1694.0,
       "passed": true,
       "failures": []
     },
@@ -99,8 +99,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 3.21,
-      "total_ms": 1070.4,
+      "avg_turn_ms": 3.23,
+      "total_ms": 1569.4,
       "passed": true,
       "failures": []
     },
@@ -119,8 +119,8 @@
       "injection_hits": 7,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 15.29,
-      "total_ms": 1192.3,
+      "avg_turn_ms": 30.23,
+      "total_ms": 2758.0,
       "passed": true,
       "failures": []
     },
@@ -138,8 +138,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 2,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 10.15,
-      "total_ms": 1071.7,
+      "avg_turn_ms": 6.05,
+      "total_ms": 1469.6,
       "passed": true,
       "failures": []
     },
@@ -158,8 +158,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 4,
-      "avg_turn_ms": 1.67,
-      "total_ms": 1368.0,
+      "avg_turn_ms": 3.73,
+      "total_ms": 1502.8,
       "passed": true,
       "failures": []
     }
