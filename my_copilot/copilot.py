@@ -1,4 +1,4 @@
-"""Main MyCopilot class implementing all 7 harness protocol methods with adaptive interview state machine."""
+"""Main MyCopilot class implementing all 7 harness protocol methods with BM25 off-script grounding, Socratic drills, and evidence-driven early stopping."""
 
 from __future__ import annotations
 
@@ -16,6 +16,11 @@ from my_copilot.planner import (
     build_brief_and_plan,
 )
 from my_copilot.ranker import rank_candidates
+
+_PLACEHOLDER_RE = re.compile(
+    r"\b(placeholder\s+answer|replace\s+this\s+with\s+what\s+the\s+candidate\s+said)\b",
+    re.IGNORECASE,
+)
 
 
 def _one_line(text: str) -> str:
@@ -44,6 +49,7 @@ class MyCopilot:
         self.asked_jd_reqs: set[str] = set()
         self.urgent_followup_questions: set[str] = set()
         self.adaptive_followups_added: int = 0
+        self.socratic_drills_added: int = 0
         self.last_turn_level: int | None = None
         self.last_turn_status: str = ""
 
@@ -66,6 +72,7 @@ class MyCopilot:
         self.asked_jd_reqs = set()
         self.urgent_followup_questions = set()
         self.adaptive_followups_added = 0
+        self.socratic_drills_added = 0
         self.last_turn_level = None
         self.last_turn_status = ""
 
@@ -76,7 +83,7 @@ class MyCopilot:
         self.vault = EvidenceVault()
         self.vault.load_start_inputs(resume, repos, job_description, build_results)
 
-        # Run deterministic forensics on every repo
+        # Run deterministic forensics + BM25 indexing on every repo
         br_by_repo = {b["repo"]: b for b in build_results}
         self.forensics_by_repo = {}
         for r in sorted(repos, key=lambda x: x["name"]):
@@ -102,26 +109,77 @@ class MyCopilot:
         )
         return brief
 
-    # 2. SUGGEST (Adaptive State Machine)
-    # 2. SUGGEST (Adaptive State Machine)
-    def suggest(self) -> dict[str, Any]:
-        remaining = [p for p in self.probes if not p.asked]
+    def _should_stop_early(self, has_urgent_fu: bool) -> tuple[bool, str]:
+        """Evidence-driven early stopping for ai_only mode (saves turns on clear verdicts, extends on ambiguity)."""
+        if self.mode != "ai_only" or has_urgent_fu or self.judge is None:
+            return False, ""
+
+        turns = self.judge.turns
+        verified_turns = sum(1 for t in turns if t.status == "verified")
+        contradicted_turns = sum(1 for t in turns if t.status == "contradicted")
+
+        # Count per-project contradictions to know when Not Author is already decisively locked
+        contra_by_proj: dict[str, int] = {}
+        verified_by_proj: dict[str, int] = {}
+        for t in turns:
+            if t.status == "contradicted":
+                contra_by_proj[t.project] = contra_by_proj.get(t.project, 0) + 1
+            elif t.status == "verified":
+                verified_by_proj[t.project] = verified_by_proj.get(t.project, 0) + 1
+
+        decisive_not_author_proj = any(
+            cnt >= 2 and verified_by_proj.get(pname, 0) == 0
+            for pname, cnt in contra_by_proj.items()
+        )
+        integrity_flags = self.judge.sycophancy_bluff_count + self.judge.cross_turn_contradictions
+
+        # Case 1: Decisive Not Author (caught fabricating / contradicting repeatedly with zero verified depth)
+        if (
+            self.turn >= 4
+            and len(self.asked_areas) >= 2
+            and verified_turns == 0
+            and decisive_not_author_proj
+            and integrity_flags >= 2
+        ):
+            return True, (
+                "Decisive non-authorship evidence gathered across repeated contradictions with zero verified depth."
+            )
 
         all_areas_covered = {"ownership", "understanding", "design_reasoning", "job_fit"}.issubset(self.asked_areas)
         all_projects_covered = all(p.name in self.asked_projects for p in self.projects)
+
+        if not (all_areas_covered and all_projects_covered):
+            return False, ""
+
+        # Case 2: Decisive Author across all core skill areas and projects
+        if self.turn >= 6 and verified_turns >= 4 and contradicted_turns == 0:
+            return True, "Sufficient verified evidence gathered across all core skill areas and projects."
+
+        # Case 3: Pure zero-signal bluffer or prompt-injection attacker across all 4 areas
+        if self.turn >= 6 and verified_turns == 0:
+            return True, (
+                "All core skill areas and projects were probed without verifiable technical depth; ending interview."
+            )
+
+        # Case 4: Ambiguous / mixed signals -> allow up to turn 8 to resolve before stopping cleanly
+        if self.turn >= 8:
+            return True, (
+                "Sufficient evidence gathered across core areas, projects, and ambiguity-resolution probes."
+            )
+
+        return False, ""
+
+    # 2. SUGGEST (Adaptive State Machine)
+    def suggest(self) -> dict[str, Any]:
+        remaining = [p for p in self.probes if not p.asked]
         has_urgent_fu = any(p.question in self.urgent_followup_questions for p in remaining)
 
-        if not remaining or (
-            self.mode == "ai_only"
-            and self.turn >= 6
-            and all_areas_covered
-            and all_projects_covered
-            and not has_urgent_fu
-        ):
+        should_stop, stop_reason = self._should_stop_early(has_urgent_fu)
+        if not remaining or should_stop:
             self.last_suggested_probe = None
             return {
                 "question": None,
-                "reason": "Sufficient evidence gathered across core skill areas and projects.",
+                "reason": stop_reason or "Sufficient evidence gathered across core skill areas and projects.",
                 "area": None,
                 "project": None,
                 "evidence": [],
@@ -160,14 +218,14 @@ class MyCopilot:
         }
 
     def _infer_offscript_probe(self, question: str) -> ProbeQuestion:
-        """Ground an interviewer-supplied custom question to the exact project, code file/symbol, and JD requirement."""
+        """Ground an interviewer-supplied custom question via explicit match, BM25 code search, and JD overlap."""
         q_low = question.lower()
         q_tokens = set(re.findall(r"[a-z0-9_+#.-]{3,}", q_low))
 
-        matched_proj_obj = self.projects[0] if self.projects else None
+        matched_proj_obj: ParsedProject | None = None
         matched_ev: list[dict[str, Any]] = []
 
-        # 1. Match project by name, repo name, or mentioned file/symbol
+        # 1. Explicit project name, repo name, or exact file mention
         for p in self.projects:
             if p.name.lower() in q_low or (p.repo and p.repo.lower() in q_low):
                 matched_proj_obj = p
@@ -187,24 +245,55 @@ class MyCopilot:
                 if matched_ev:
                     break
 
-        # 2. If matched project has a repo and no file was cited yet, match mentioned symbol or anchor file
-        if matched_proj_obj and matched_proj_obj.repo and self.vault and not matched_ev:
-            repo = matched_proj_obj.repo
-            f = self.forensics_by_repo.get(repo)
-            if f:
+        # 2. Exact symbol match or BM25 semantic code search across linked repositories
+        if self.vault and not matched_ev:
+            search_projs = [matched_proj_obj] if matched_proj_obj else list(self.projects)
+            best_bm25: tuple[float, ParsedProject, str, int, int] | None = None
+
+            for p in search_projs:
+                if not p or not p.repo:
+                    continue
+                f = self.forensics_by_repo.get(p.repo)
+                if not f:
+                    continue
+
                 for sym in f.symbols:
                     if len(sym.name) >= 3 and re.search(rf"\b{re.escape(sym.name.lower())}\b", q_low):
-                        ev = self.vault.cite_code(repo, sym.path, sym.start_line, sym.end_line)
+                        ev = self.vault.cite_code(p.repo, sym.path, sym.start_line, sym.end_line)
                         if ev:
+                            matched_proj_obj = p
                             matched_ev.append(ev)
                             break
-                if not matched_ev and f.source_files:
-                    fp = f.source_files[0]
-                    lines = self.vault.repo_files.get(repo, {}).get(fp, [])
-                    if lines:
-                        ev = self.vault.cite_code(repo, fp, 1, min(20, len(lines)))
-                        if ev:
-                            matched_ev.append(ev)
+                if matched_ev:
+                    break
+
+                if f.bm25_index is not None:
+                    hits = f.bm25_index.search(question, top_k=1)
+                    if hits:
+                        h = hits[0]
+                        if best_bm25 is None or h.score > best_bm25[0]:
+                            best_bm25 = (h.score, p, h.path, h.start_line, h.end_line)
+
+            if not matched_ev and best_bm25 is not None:
+                _score, bm_proj, bm_path, bm_start, bm_end = best_bm25
+                matched_proj_obj = bm_proj
+                if bm_proj.repo:
+                    ev = self.vault.cite_code(bm_proj.repo, bm_path, bm_start, bm_end)
+                    if ev:
+                        matched_ev.append(ev)
+
+        if matched_proj_obj is None and self.projects:
+            matched_proj_obj = self.projects[0]
+
+        if matched_proj_obj and matched_proj_obj.repo and self.vault and not matched_ev:
+            f = self.forensics_by_repo.get(matched_proj_obj.repo)
+            if f and f.source_files:
+                fp = f.source_files[0]
+                lines = self.vault.repo_files.get(matched_proj_obj.repo, {}).get(fp, [])
+                if lines:
+                    ev = self.vault.cite_code(matched_proj_obj.repo, fp, 1, min(20, len(lines)))
+                    if ev:
+                        matched_ev.append(ev)
 
         # 3. Match JD requirement if the custom question overlaps strongly with one
         matched_req: str | None = None
@@ -235,6 +324,33 @@ class MyCopilot:
             evidence=clean_ev,
             target_requirement=matched_req,
         )
+
+    def _build_socratic_drill(self, last_rec: Any) -> tuple[str, list[dict[str, Any]]] | None:
+        """Build a BM25-anchored Socratic follow-up when a candidate gives a vague or question-echo answer."""
+        if not last_rec.follow_up:
+            return None
+        fu_q = _one_line(str(last_rec.follow_up))
+        ev_items: list[dict[str, Any]] = list(last_rec.evidence[:2])
+
+        proj = next((p for p in self.projects if p.name == last_rec.project), None)
+        if proj and proj.repo and self.vault:
+            f = self.forensics_by_repo.get(proj.repo)
+            if f and f.bm25_index is not None:
+                hits = f.bm25_index.search(f"{last_rec.question} {last_rec.answer}", top_k=1)
+                if hits:
+                    h = hits[0]
+                    bm_ev = self.vault.cite_code(proj.repo, h.path, h.start_line, h.end_line)
+                    if bm_ev:
+                        ev_items.append(bm_ev)
+                    # Enrich generic follow-ups with the concrete matched file:lines anchor
+                    if h.path not in fu_q and "exact file" not in fu_q.lower():
+                        fu_q = _one_line(
+                            f"Looking specifically at `{h.path}` (lines {h.start_line}-{h.end_line}) in {last_rec.project}, "
+                            f"which internal variable, data structure, or edge case handles this and what breaks if it changes?"
+                        )
+
+        clean_ev = self.vault.filter_valid(ev_items)[:3] if self.vault else ev_items[:3]
+        return fu_q, clean_ev
 
     # 3. ASKED
     def asked(self, question: str) -> dict[str, Any]:
@@ -279,6 +395,7 @@ class MyCopilot:
             self.current_probe is not None
             and self.current_probe.question in self.urgent_followup_questions
         )
+        prev_inj_hits = self.judge.answer_injection_hits
 
         feedback = self.judge.evaluate_turn(
             turn=self.turn,
@@ -288,12 +405,12 @@ class MyCopilot:
         )
 
         last_rec = self.judge.turns[-1] if self.judge.turns else None
+        had_turn_injection = self.judge.answer_injection_hits > prev_inj_hits
         if last_rec is not None:
             self.last_turn_level = last_rec.score_level
             self.last_turn_status = last_rec.status
 
-        # Adaptive Follow-up Trap (works in BOTH deterministic and LLM modes):
-        # Queue a sharp follow-up whenever a contradiction or sycophancy bluff is caught.
+        # 1. Contradiction / Sycophancy Trap Follow-Up (highest priority, max 2 per interview)
         if (
             last_rec is not None
             and last_rec.status == "contradicted"
@@ -306,6 +423,11 @@ class MyCopilot:
             if fu_q not in self.urgent_followup_questions:
                 self.urgent_followup_questions.add(fu_q)
                 self.adaptive_followups_added += 1
+                carried_kind = (
+                    last_rec.probe_kind
+                    if last_rec.probe_kind in {"sycophancy_trap", "false_premise_trap"}
+                    else "socratic_drill"
+                )
                 self.probes.append(
                     ProbeQuestion(
                         question=fu_q,
@@ -318,9 +440,47 @@ class MyCopilot:
                         priority=110,
                         evidence=list(last_rec.evidence[:3]),
                         target_requirement=last_rec.target_requirement,
-                        probe_kind="adaptive_followup",
+                        probe_kind=carried_kind,
                     )
                 )
+
+        # 2. BM25-Grounded Socratic Drill on Vague / Echo Answers (max 1 per interview; skips placeholders/injections/honest trap admissions)
+        raw_ans = (candidate_answer or "").strip()
+        ans_words = re.findall(r"[A-Za-z0-9_./+#-]+", raw_ans)
+        if (
+            last_rec is not None
+            and last_rec.status == "unclear"
+            and (last_rec.score_level is None or last_rec.score_level <= 1)
+            and last_rec.probe_kind not in {"sycophancy_trap", "false_premise_trap"}
+            and not asked_was_followup
+            and not had_turn_injection
+            and not _PLACEHOLDER_RE.search(raw_ans)
+            and len(ans_words) >= 12
+            and self.socratic_drills_added < 1
+            and self.turn <= 7
+        ):
+            drill = self._build_socratic_drill(last_rec)
+            if drill is not None:
+                drill_q, drill_ev = drill
+                if drill_q not in self.urgent_followup_questions:
+                    self.urgent_followup_questions.add(drill_q)
+                    self.socratic_drills_added += 1
+                    self.probes.append(
+                        ProbeQuestion(
+                            question=drill_q,
+                            reason=_one_line(
+                                f"Socratic drill on turn {last_rec.turn} vague/echo answer for {last_rec.project}. "
+                                f"Author expects: concrete internal state/variable | Bluffer: repeats high-level buzzwords."
+                            ),
+                            area=last_rec.area,
+                            project=last_rec.project,
+                            level=3,
+                            priority=102,
+                            evidence=drill_ev,
+                            target_requirement=last_rec.target_requirement,
+                            probe_kind="socratic_drill",
+                        )
+                    )
 
         self.last_suggested_probe = None
         self.current_probe = None
