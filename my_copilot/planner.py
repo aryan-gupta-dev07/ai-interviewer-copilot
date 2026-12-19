@@ -1,4 +1,4 @@
-"""Deterministic resume/JD parser, project ranker, deep claim verifier, and Anti-AI Level 1-4 probe planner."""
+"""Deterministic resume/JD parser, two-pass fuzzy repo linker, deep claim verifier, and Anti-AI Level 1-4 probe planner."""
 
 from __future__ import annotations
 
@@ -231,6 +231,8 @@ _ENTRYPOINT_FILENAMES = frozenset(
         "main.java",
         "main.js",
         "main.ts",
+        "main.go",
+        "main.rs",
         "cli.py",
         "cli.js",
         "index.js",
@@ -284,6 +286,8 @@ _STDLIB_PREFIXES = frozenset(
         "iostream", "vector", "string", "unordered_map", "map", "list", "set", "algorithm",
         "fstream", "sstream", "cstdint", "cstring", "cmath", "memory", "optional", "chrono",
         "cstdio", "cstdlib", "cassert", "stdexcept", "limits", "array", "deque", "queue",
+        "fmt", "net", "sync", "context", "encoding", "strings", "strconv", "bufio",
+        "bytes", "errors", "flag", "sort", "testing", "std", "core", "alloc",
     }
 )
 
@@ -479,13 +483,13 @@ def _clean_project_title(header_line: str) -> str:
     return _one_line(s)
 
 
-def _match_repo(
+def _match_repo_exact(
     title: str,
     block_text: str,
     repos: list[dict[str, str]],
     used_repos: set[str],
 ) -> tuple[str | None, str | None]:
-    """Match a resume project to at most one repo (URL exact match first, then name match)."""
+    """Pass 1: Match a resume project to at most one repo (URL exact match first, then normalized name match)."""
     urls = _URL_RE.findall(block_text)
     norm_urls = [u.rstrip(".,);]") for u in urls]
 
@@ -507,11 +511,27 @@ def _match_repo(
     return None, (norm_urls[0] if norm_urls else None)
 
 
+def _repo_profile_keywords(repo_info: dict[str, str], forensics: RepoForensics | None) -> set[str]:
+    """Build deterministic content fingerprint keywords for fuzzy project-to-repo linking."""
+    parts = [repo_info.get("name", "").replace("-", " ").replace("_", " ")]
+    if forensics is not None:
+        parts.extend(forensics.languages.keys())
+        parts.extend(forensics.imports[:30])
+        parts.extend(
+            p.rsplit("/", 1)[-1].rsplit(".", 1)[0].replace("-", " ").replace("_", " ")
+            for p in forensics.source_files[:25]
+        )
+        parts.extend(s.name.replace("_", " ") for s in forensics.symbols[:35])
+        parts.append(forensics.readme_sanitized[:1200])
+    return _keywords(" ".join(parts))
+
+
 def extract_resume_projects(
     resume_text: str,
     repos: list[dict[str, str]],
+    forensics_by_repo: dict[str, RepoForensics] | None = None,
 ) -> list[ParsedProject]:
-    """Parse projects and bullet claims from resume.txt, matching linked repos cleanly."""
+    """Parse projects and bullet claims from resume.txt, using 2-pass exact + fuzzy content repo linking."""
     lines = resume_text.splitlines()
     in_projects = False
     section_lines: list[str] = []
@@ -557,10 +577,12 @@ def extract_resume_projects(
     used_repos: set[str] = set()
     used_names: set[str] = set()
     parsed: list[ParsedProject] = []
+    parsed_block_texts: list[str] = []
 
+    # Pass 1: Strict URL and normalized repo-name matching
     for header, bullets in blocks:
         block_text = header + "\n" + "\n".join(bullets)
-        repo_name, repo_url = _match_repo(header, block_text, repos, used_repos)
+        repo_name, repo_url = _match_repo_exact(header, block_text, repos, used_repos)
         if not bullets and repo_name is None:
             continue
 
@@ -582,6 +604,43 @@ def extract_resume_projects(
                 raw_claims=bullets,
             )
         )
+        parsed_block_texts.append(block_text)
+
+    # Pass 2: Deterministic fuzzy content-overlap linking for renamed/mismatched resume titles & unused repos
+    unlinked_proj_idxs = [i for i, p in enumerate(parsed) if p.repo is None]
+    unused_repos = [r for r in sorted(repos, key=lambda x: x["name"]) if r["name"] not in used_repos]
+
+    if unlinked_proj_idxs and unused_repos and forensics_by_repo:
+        repo_kw_map = {
+            r["name"]: _repo_profile_keywords(r, forensics_by_repo.get(r["name"]))
+            for r in unused_repos
+        }
+        repo_info_map = {r["name"]: r for r in unused_repos}
+        candidate_pairs: list[tuple[int, float, int, str]] = []
+
+        for pidx in unlinked_proj_idxs:
+            p_kw = _keywords(parsed[pidx].name + " " + parsed_block_texts[pidx])
+            if not p_kw:
+                continue
+            denom = max(1, min(len(p_kw), 12))
+            for rname, r_kw in repo_kw_map.items():
+                overlap = p_kw & r_kw
+                ov_cnt = len(overlap)
+                coverage = ov_cnt / denom
+                min_req = 2 if len(p_kw) <= 6 else 3
+                if ov_cnt >= min_req and coverage >= 0.22:
+                    candidate_pairs.append((ov_cnt, round(coverage, 4), pidx, rname))
+
+        candidate_pairs.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
+        assigned_projs: set[int] = set()
+        for _ov, _cov, pidx, rname in candidate_pairs:
+            if pidx in assigned_projs or rname in used_repos:
+                continue
+            assigned_projs.add(pidx)
+            used_repos.add(rname)
+            parsed[pidx].repo = rname
+            if not parsed[pidx].url:
+                parsed[pidx].url = repo_info_map[rname].get("url")
 
     for r in sorted(repos, key=lambda x: x["name"]):
         if r["name"] not in used_repos:
@@ -716,7 +775,7 @@ def _check_zero_dependencies(
         clean = imp.strip().lstrip("./")
         if not clean or clean.endswith((".h", ".hpp", ".js", ".mjs", ".cjs")):
             continue
-        root = re.split(r"[./]", clean)[0].lower()
+        root = re.split(r"[./:]", clean)[0].lower()
         if root and root not in _STDLIB_PREFIXES and root not in local_stems:
             external_imports.append(imp)
 
@@ -962,10 +1021,15 @@ def _verify_claim_deterministic(
     # 7. Language / implementation statement check
     lang_map = {
         "python": "Python",
+        "jupyter": "Python",
+        "notebook": "Python",
         "javascript": "JavaScript",
         "typescript": "TypeScript",
         "java": "Java",
         "c++": "C++",
+        "golang": "Go",
+        "go": "Go",
+        "rust": "Rust",
     }
     for tok, canonical in lang_map.items():
         if re.search(rf"\b{re.escape(tok)}\b", claim_lower) and canonical in forensics.languages:
@@ -1659,7 +1723,7 @@ def build_brief_and_plan(
     jd_reqs = extract_jd_requirements(jd_text, vault)
     jd_all_kw = set().union(*(r.keywords for r in jd_reqs)) if jd_reqs else _keywords(jd_text)
 
-    projects = extract_resume_projects(resume_text, repos)
+    projects = extract_resume_projects(resume_text, repos, forensics_by_repo=forensics_by_repo)
 
     for proj in projects:
         f = forensics_by_repo.get(proj.repo) if proj.repo else None

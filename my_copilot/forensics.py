@@ -1,8 +1,10 @@
-"""Deterministic, language-agnostic Git, code, call-graph, evolution, and build forensics engine."""
+"""Deterministic, language-agnostic Git, AST/code, call-graph, evolution, BM25 retrieval, and build forensics engine."""
 
 from __future__ import annotations
 
 import ast
+import json
+import math
 import re
 import subprocess
 from collections import Counter
@@ -15,6 +17,7 @@ from my_copilot.security import InjectionHit, scan_and_quarantine
 
 _LANG_BY_EXT: dict[str, str] = {
     ".py": "Python",
+    ".ipynb": "Python",
     ".js": "JavaScript",
     ".mjs": "JavaScript",
     ".cjs": "JavaScript",
@@ -26,6 +29,7 @@ _LANG_BY_EXT: dict[str, str] = {
     ".h": "C/C++",
     ".cpp": "C++",
     ".cc": "C++",
+    ".cxx": "C++",
     ".hpp": "C++",
     ".go": "Go",
     ".rs": "Rust",
@@ -33,18 +37,48 @@ _LANG_BY_EXT: dict[str, str] = {
     ".sh": "Shell",
 }
 
+# Unseen & messy repo shield: skip vendored, build, cache, and generated files so start() never stalls
+_JUNK_DIR_NAMES = frozenset(
+    {
+        "node_modules", ".venv", "venv", "env", ".env", "dist", "build", "target", "out",
+        ".next", ".nuxt", "__pycache__", ".pytest_cache", ".mypy_cache", "vendor",
+        "third_party", "coverage", ".gradle", ".idea", ".vscode", ".git", "site-packages",
+        "bower_components", "eggs", ".eggs",
+    }
+)
+
+_JUNK_FILENAMES = frozenset(
+    {
+        "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "pipfile.lock",
+        "cargo.lock", "go.sum", "composer.lock", "gemfile.lock",
+    }
+)
+
+_JUNK_SUFFIXES = (
+    ".min.js", ".min.css", ".bundle.js", ".chunk.js", ".map", ".pb.go", "_pb2.py",
+)
+
+_MAX_SCANNED_LINES = 5000
+
 _SYMBOL_PATTERNS: list[re.Pattern[str]] = [
     # Python def/class
     re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b"),
-    # JS/TS function/class
+    # JS/TS function/class or exported const arrow function
     re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b"),
-    # Java/C++ class/struct/method
+    re.compile(r"^\s*(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]{2,})\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>"),
+    # Go func / type struct / interface
+    re.compile(r"^\s*func\s+(?:\([^)]+\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    re.compile(r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)\b"),
+    # Rust fn / struct / enum / trait
+    re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)\b"),
+    # Java/C++ class/struct/interface/enum
     re.compile(
-        r"^\s*(?:public|private|protected|static|final|virtual|inline|template\s*<[^>]+>\s*)*"
-        r"(?:class|struct|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+        r"^\s*(?:public|private|protected|static|final|virtual|inline|abstract|template\s*<[^>]+>\s*)*"
+        r"(?:class|struct|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
     ),
+    # Java methods
     re.compile(
-        r"^\s*(?:public|private|protected)\s+(?:static\s+)?[A-Za-z0-9_<>\[\],\s]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("
+        r"^\s*(?:public|private|protected)\s+(?:static\s+)?(?:final\s+)?(?:synchronized\s+)?[A-Za-z0-9_<>\[\],\s]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("
     ),
     # C/C++ top-level function or Class::method
     re.compile(
@@ -57,10 +91,12 @@ _IMPORT_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"""require\(\s*['"]([^'"]+)['"]\s*\)"""),  # CommonJS
     re.compile(r"""^\s*import\s+.*?\s+from\s+['"]([^'"]+)['"]"""),  # ESM
     re.compile(r'^\s*#include\s*[<"]([^>"]+)[>"]'),  # C/C++
+    re.compile(r'^\s*(?:import\s+)?"([A-Za-z0-9_./-]+)"'),  # Go
+    re.compile(r"^\s*use\s+([A-Za-z0-9_:]+)"),  # Rust
 ]
 
 _MAGIC_CONST_RE = re.compile(
-    r"^\s*(?:const\s+|final\s+|static\s+|#define\s+)?([A-Z][A-Z0-9_]{2,})\s*(?:=|\s)\s*([0-9]+(?:\.[0-9]+)?|0x[0-9a-fA-F]+)\b"
+    r"^\s*(?:pub\s+)?(?:const\s+|final\s+|static\s+|#define\s+)?([A-Z][A-Z0-9_]{2,})\s*(?::[^=]+)?(?:=|\s)\s*([0-9]+(?:\.[0-9]+)?|0x[0-9a-fA-F]+)\b"
 )
 
 _BUGFIX_MSG_RE = re.compile(
@@ -83,7 +119,7 @@ _FILE_LINE_PATTERNS: list[re.Pattern[str]] = [
         re.IGNORECASE,
     ),
     re.compile(
-        r"([A-Za-z0-9_./\\-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|java|c|h|cpp|cc|hpp|go|rs)):(\d+)(?::\d+)?"
+        r"([A-Za-z0-9_./\\-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|java|c|h|cpp|cc|cxx|hpp|go|rs)):(\d+)(?::\d+)?"
     ),
 ]
 
@@ -106,31 +142,178 @@ _GENERIC_CALL_NAMES = frozenset(
         "for", "format", "free", "from", "get", "has", "hash", "if", "import", "init",
         "insert", "int", "is", "isinstance", "items", "join", "keys", "len", "list", "load",
         "log", "main", "make", "malloc", "map", "max", "min", "move", "new", "next", "open",
-        "parse", "pop", "print", "printf", "push", "push_back", "put", "range", "read",
-        "remove", "replace", "reset", "return", "run", "save", "set", "size", "sizeof",
-        "sort", "sorted", "split", "start", "static_cast", "stop", "str", "strip", "sum",
-        "super", "switch", "test", "throw", "to_string", "tuple", "type", "update", "values",
-        "while", "write",
+        "parse", "pop", "print", "printf", "println", "push", "push_back", "put", "range",
+        "read", "remove", "replace", "reset", "return", "run", "save", "set", "size",
+        "sizeof", "sort", "sorted", "split", "start", "static_cast", "stop", "str", "strip",
+        "sum", "super", "switch", "test", "throw", "to_string", "tuple", "type", "unwrap",
+        "update", "values", "while", "write",
     }
 )
 
 _CONCURRENCY_TOKEN_RE = re.compile(
     r"\b(threading|multiprocessing|concurrent\.futures|asyncio|pthread|std::thread|"
     r"std::mutex|std::shared_mutex|std::lock_guard|std::unique_lock|std::atomic|"
-    r"mutex|rwlock|semaphore|synchronized|goroutine|worker_threads)\b",
+    r"mutex|rwlock|semaphore|synchronized|goroutine|worker_threads|tokio::spawn|sync\.Mutex)\b",
     re.IGNORECASE,
 )
 
 _SQL_OR_CACHE_TOKEN_RE = re.compile(
-    r"\b(sqlite3?|postgres(?:ql)?|psycopg2?|mysql|sqlalchemy|pymongo|mongodb|redis|memcached|cassandra)\b",
+    r"\b(sqlite3?|postgres(?:ql)?|psycopg2?|mysql|sqlalchemy|pymongo|mongodb|redis|memcached|cassandra|jdbc)\b",
     re.IGNORECASE,
 )
 
 _NETWORK_HTTP_TOKEN_RE = re.compile(
     r"\b(http\.server|BaseHTTPRequestHandler|flask|fastapi|django|express|socket|urllib|"
-    r"requests|aiohttp|httpx|grpc|websocket|listen\(|bind\(|accept\()\b",
+    r"requests|aiohttp|httpx|grpc|websocket|net/http|actix_web|axum|listen\(|bind\(|accept\()\b",
     re.IGNORECASE,
 )
+
+_BM25_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "that", "this", "with", "from", "into", "your", "what", "how",
+        "why", "when", "where", "which", "does", "would", "could", "should", "have", "has",
+        "not", "are", "was", "were", "can", "will", "about", "there", "their", "then",
+        "return", "self", "none", "true", "false", "const", "void", "int", "str", "string",
+        "import", "def", "class", "public", "private", "static", "final", "func", "let", "var",
+    }
+)
+
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+")
+
+
+def _tokenize_bm25(text: str) -> list[str]:
+    """Identifier-aware tokenizer splitting snake_case and camelCase while keeping full tokens."""
+    tokens: list[str] = []
+    for raw in re.findall(r"[A-Za-z_][A-Za-z0-9_]{1,}|[0-9]{2,}", text):
+        low = raw.lower()
+        if len(low) >= 2 and low not in _BM25_STOPWORDS:
+            tokens.append(low)
+        if "_" in raw:
+            for part in raw.split("_"):
+                pl = part.lower()
+                if len(pl) >= 2 and pl not in _BM25_STOPWORDS and pl != low:
+                    tokens.append(pl)
+        elif any(c.isupper() for c in raw[1:]):
+            for part in _CAMEL_SPLIT_RE.findall(raw):
+                pl = part.lower()
+                if len(pl) >= 2 and pl not in _BM25_STOPWORDS and pl != low:
+                    tokens.append(pl)
+    return tokens
+
+
+@dataclass
+class CodeChunkHit:
+    """Single compact code snippet returned by BM25 retrieval."""
+
+    path: str
+    start_line: int
+    end_line: int
+    score: float
+    snippet: str
+
+
+class CodeBM25Index:
+    """Zero-dependency, deterministic Okapi BM25 retriever over overlapping 20-line code chunks."""
+
+    def __init__(
+        self,
+        chunks: list[tuple[str, int, int, str]],
+        k1: float = 1.5,
+        b: float = 0.75,
+    ) -> None:
+        self.k1 = k1
+        self.b = b
+        self._chunks = chunks  # (path, start_line, end_line, formatted_snippet)
+        self._doc_tfs: list[Counter[str]] = []
+        self._doc_lens: list[int] = []
+        self._df: Counter[str] = Counter()
+
+        for path, _s, _e, snippet in chunks:
+            toks = _tokenize_bm25(f"{path} {snippet}")
+            tf = Counter(toks)
+            self._doc_tfs.append(tf)
+            self._doc_lens.append(len(toks))
+            for term in tf.keys():
+                self._df[term] += 1
+
+        self._n_docs = len(chunks)
+        self._avgdl = (sum(self._doc_lens) / self._n_docs) if self._n_docs > 0 else 1.0
+
+    @classmethod
+    def build(
+        cls,
+        paths: list[str],
+        file_map: dict[str, list[str]],
+        window: int = 20,
+        stride: int = 12,
+        max_chunks: int = 600,
+    ) -> CodeBM25Index:
+        chunks: list[tuple[str, int, int, str]] = []
+        for path in sorted(paths):
+            if len(chunks) >= max_chunks:
+                break
+            lines = file_map.get(path, [])
+            if not lines or _is_minified_or_huge(lines):
+                continue
+            total = len(lines)
+            start = 1
+            while start <= total and len(chunks) < max_chunks:
+                end = min(total, start + window - 1)
+                snippet = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(start, end + 1))
+                chunks.append((path, start, end, snippet))
+                if end >= total:
+                    break
+                start += stride
+        return cls(chunks)
+
+    def search(self, query: str, top_k: int = 3) -> list[CodeChunkHit]:
+        if self._n_docs == 0 or not query.strip():
+            return []
+        q_terms = _tokenize_bm25(query)
+        if not q_terms:
+            return []
+
+        unique_q = list(dict.fromkeys(q_terms))
+        scored: list[tuple[float, str, int, int, str]] = []
+
+        for idx, tf in enumerate(self._doc_tfs):
+            dl = self._doc_lens[idx]
+            if dl == 0:
+                continue
+            score = 0.0
+            for term in unique_q:
+                freq = tf.get(term, 0)
+                if freq == 0:
+                    continue
+                df = self._df.get(term, 0)
+                idf = math.log(1.0 + (self._n_docs - df + 0.5) / (df + 0.5))
+                denom = freq + self.k1 * (1.0 - self.b + self.b * (dl / self._avgdl))
+                score += idf * ((freq * (self.k1 + 1.0)) / denom)
+            if score > 0.0:
+                path, s_line, e_line, snippet = self._chunks[idx]
+                scored.append((round(score, 6), path, s_line, e_line, snippet))
+
+        # Deterministic tie-breaking: highest BM25 score -> path -> start_line
+        scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+
+        results: list[CodeChunkHit] = []
+        selected_ranges: list[tuple[str, int, int]] = []
+        for score, path, s_line, e_line, snippet in scored:
+            if any(p == path and not (e_line < s or s_line > e) for p, s, e in selected_ranges):
+                continue
+            selected_ranges.append((path, s_line, e_line))
+            results.append(
+                CodeChunkHit(
+                    path=path,
+                    start_line=s_line,
+                    end_line=e_line,
+                    score=score,
+                    snippet=snippet,
+                )
+            )
+            if len(results) >= top_k:
+                break
+        return results
 
 
 @dataclass
@@ -272,6 +455,34 @@ class RepoForensics:
     commit_evolutions: list[CommitEvolution] = field(default_factory=list)
     untested_symbols: list[UntestedSymbol] = field(default_factory=list)
     false_premise_anchors: list[FalsePremiseAnchor] = field(default_factory=list)
+    bm25_index: CodeBM25Index | None = None
+    skipped_junk_files: int = 0
+
+
+def _is_junk_path(rel_path: str) -> bool:
+    """Skip vendored dependencies, build artifacts, lockfiles, and minified bundles."""
+    norm = rel_path.replace("\\", "/").lower()
+    parts = [p for p in norm.split("/") if p]
+    if any(p in _JUNK_DIR_NAMES for p in parts[:-1]):
+        return True
+    name = parts[-1] if parts else ""
+    if name in _JUNK_FILENAMES:
+        return True
+    if any(name.endswith(suf) for suf in _JUNK_SUFFIXES):
+        return True
+    return False
+
+
+def _is_minified_or_huge(lines: list[str]) -> bool:
+    """Detect generated/minified blobs that would waste memory or stall start()."""
+    if len(lines) > _MAX_SCANNED_LINES:
+        return True
+    if not lines:
+        return False
+    sample = lines[:80]
+    avg_len = sum(len(ln) for ln in sample) / len(sample)
+    max_len = max(len(ln) for ln in sample)
+    return avg_len > 260 and max_len > 1000
 
 
 def _run_git(repo_path: str, args: list[str]) -> str:
@@ -288,11 +499,21 @@ def _run_git(repo_path: str, args: list[str]) -> str:
 
 
 def _analyze_git(repo_name: str, repo_path: str) -> tuple[list[CommitInfo], int, list[InjectionHit]]:
-    """Parse full main-branch commit history, numstats, and author count (never leaking PII)."""
-    raw = _run_git(
-        repo_path,
-        ["log", "main", "--numstat", "--format=COMMIT|%H|%ct|%ae|%s"],
-    )
+    """Parse commit history safely (main -> HEAD fallback; zero-crash on empty/unborn repos)."""
+    raw = ""
+    for ref in ("main", "HEAD"):
+        try:
+            raw = _run_git(
+                repo_path,
+                ["log", ref, "--numstat", "--format=COMMIT|%H|%ct|%ae|%s"],
+            )
+            if raw.strip():
+                break
+        except Exception:
+            continue
+
+    if not raw.strip():
+        return [], 0, []
 
     commits: list[CommitInfo] = []
     authors: set[str] = set()
@@ -334,12 +555,21 @@ def _is_test_file(rel_path: str) -> bool:
     return (
         "/test" in f"/{low}"
         or "/tests/" in f"/{low}"
+        or "/__tests__/" in f"/{low}"
         or name.startswith("test_")
-        or name.endswith(("_test.py", ".test.js", ".spec.js", ".test.ts", "test.java", "_test.cpp", "_test.c"))
+        or name.endswith(
+            (
+                "_test.py", "_test.go", "_test.rs", ".test.js", ".spec.js",
+                ".test.ts", ".spec.ts", ".test.tsx", ".spec.tsx",
+                "test.java", "tests.java", "_test.cpp", "_test.c",
+            )
+        )
     )
 
 
 def _is_meaningful_code_path(rel_path: str) -> bool:
+    if _is_junk_path(rel_path):
+        return False
     ext = Path(rel_path).suffix.lower()
     name = Path(rel_path).name.lower()
     if ext not in _LANG_BY_EXT:
@@ -364,7 +594,6 @@ def _resolve_symbol_for_line(
     """Find the enclosing function/class name from extracted symbols or git's @@ header."""
     matches = [s for s in symbols_by_path.get(path, []) if s.start_line <= line_no <= s.end_line]
     if matches:
-        # Prefer innermost (narrowest) enclosing symbol
         matches.sort(key=lambda s: (s.end_line - s.start_line, -s.start_line))
         return matches[0].name
     if header_hint:
@@ -411,6 +640,106 @@ class _PyScopedCallCollector(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _extract_python_ast_signals(
+    rel_path: str,
+    lines: list[str],
+) -> tuple[list[SymbolInfo], set[str], list[ConstantInfo]] | None:
+    """Use exact Python AST to extract symbol spans, imports, and uppercase numeric constants."""
+    try:
+        tree = ast.parse("\n".join(lines))
+    except SyntaxError:
+        return None
+
+    total = len(lines)
+    syms: list[SymbolInfo] = []
+    imports: set[str] = set()
+    consts: list[ConstantInfo] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            s_line = max(1, int(getattr(node, "lineno", 1)))
+            e_line = int(getattr(node, "end_lineno", s_line) or s_line)
+            e_line = max(s_line, min(total, e_line))
+            syms.append(SymbolInfo(path=rel_path, name=node.name, start_line=s_line, end_line=e_line))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name and len(alias.name) <= 60:
+                    imports.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module and len(node.module) <= 60:
+                imports.add(node.module)
+        elif isinstance(node, ast.Assign) and len(consts) < 12:
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, (int, float)) and not isinstance(node.value.value, bool):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and re.match(r"^[A-Z][A-Z0-9_]{2,}$", target.id):
+                        consts.append(
+                            ConstantInfo(
+                                path=rel_path,
+                                name=target.id,
+                                value=str(node.value.value),
+                                line_no=int(getattr(node, "lineno", 1)),
+                            )
+                        )
+
+    syms.sort(key=lambda s: (s.start_line, s.name))
+    return syms, imports, consts
+
+
+def _extract_ipynb_signals(
+    rel_path: str,
+    lines: list[str],
+) -> tuple[list[SymbolInfo], set[str], int]:
+    """Parse Jupyter notebook code cells and map discovered symbols to valid line spans in the raw .ipynb file."""
+    raw = "\n".join(lines)
+    try:
+        nb = json.loads(raw)
+    except Exception:
+        return [], set(), 0
+
+    cells = nb.get("cells")
+    if not isinstance(cells, list):
+        return [], set(), 0
+
+    total_raw_lines = len(lines)
+    code_loc = 0
+    imports: set[str] = set()
+    syms: list[SymbolInfo] = []
+    seen_syms: set[str] = set()
+
+    for cell in cells:
+        if not isinstance(cell, dict) or cell.get("cell_type") != "code":
+            continue
+        src = cell.get("source", [])
+        cell_text = "".join(src) if isinstance(src, list) else str(src)
+        cell_lines = cell_text.splitlines()
+        code_loc += len(cell_lines)
+
+        try:
+            tree = ast.parse(cell_text)
+        except SyntaxError:
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name and len(alias.name) <= 60:
+                        imports.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module and len(node.module) <= 60:
+                    imports.add(node.module)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name in seen_syms:
+                    continue
+                seen_syms.add(node.name)
+                # Locate the JSON line containing the def/class signature so EvidenceVault citations verify
+                anchor = f"def {node.name}" if not isinstance(node, ast.ClassDef) else f"class {node.name}"
+                hit_line = next((i for i, ln in enumerate(lines, start=1) if anchor in ln), 1)
+                end_line = min(total_raw_lines, hit_line + 18)
+                syms.append(SymbolInfo(path=rel_path, name=node.name, start_line=hit_line, end_line=end_line))
+
+    return syms, imports, code_loc
+
+
 def _extract_file_import_stems(lines: list[str]) -> set[str]:
     """Extract lowercase module/header stems imported or included by a single file."""
     stems: set[str] = set()
@@ -420,7 +749,7 @@ def _extract_file_import_stems(lines: list[str]) -> set[str]:
             if not m:
                 continue
             raw_imp = next((g for g in m.groups() if g), "")
-            for tok in re.split(r"[,;\s]+", raw_imp):
+            for tok in re.split(r"[,;\s:]+", raw_imp):
                 cleaned = tok.strip().strip("\"'")
                 if not cleaned:
                     continue
@@ -463,10 +792,10 @@ def _extract_cross_file_call_graph(
     seen_pairs: set[tuple[str, str, str, str]] = set()
 
     for caller_path in sorted(source_files):
-        if Path(caller_path).name.lower() in {"__init__.py", "setup.py"}:
+        if Path(caller_path).name.lower() in {"__init__.py", "setup.py"} or caller_path.lower().endswith(".ipynb"):
             continue
         lines = file_map.get(caller_path, [])
-        if not lines:
+        if not lines or _is_minified_or_huge(lines):
             continue
         import_stems = _extract_file_import_stems(lines)
         raw_calls: list[tuple[str, str, int]] = []
@@ -504,19 +833,16 @@ def _extract_cross_file_call_graph(
             if not candidates:
                 continue
 
-            # Import-aware resolution: prefer callee whose module/header stem is explicitly imported
             imported_matches = [
                 s for s in candidates if Path(s.path).stem.lower() in import_stems
             ]
             if imported_matches:
                 target = imported_matches[0]
             elif len(candidates) == 1 and len(callee_name) >= 5:
-                # Unique cross-file symbol in the repo (e.g. C++ helper linked across translation units)
                 target = candidates[0]
             else:
                 continue
 
-            # Skip self-declarations in header/source pairs with identical symbol name
             if caller_sym == target.name and Path(caller_path).stem == Path(target.path).stem:
                 continue
 
@@ -537,7 +863,6 @@ def _extract_cross_file_call_graph(
                 )
             )
 
-    # Prefer edges into core non-header implementation files with real function callers
     edges.sort(
         key=lambda e: (
             0 if e.caller_symbol != "<module>" else 1,
@@ -564,7 +889,6 @@ def _extract_commit_evolutions(
 
     src_set = set(source_files)
     touches_by_file: dict[str, list[CommitInfo]] = {}
-    # commits are newest-first from `git log`
     for c in commits:
         for fp in c.files:
             if fp in src_set and not _is_test_file(fp):
@@ -578,7 +902,6 @@ def _extract_commit_evolutions(
     for path, c_list in sorted(touches_by_file.items()):
         if len(c_list) < 2:
             continue
-        # Latest commit vs. earliest distinct commit on this file (prefer non-identical subjects)
         later = c_list[0]
         earlier = next(
             (c for c in reversed(c_list[1:]) if c.subject.lower() != later.subject.lower()),
@@ -629,7 +952,7 @@ def _extract_untested_symbols(
     test_tokens: set[str] = set()
     for tf in test_files:
         lines = file_map.get(tf, [])
-        if not lines:
+        if not lines or _is_minified_or_huge(lines):
             continue
         cleaned = _strip_comments_keep_lines(
             "\n".join(lines), is_python=tf.lower().endswith(".py")
@@ -686,14 +1009,13 @@ def _extract_false_premise_anchors(
         return []
 
     all_code_blob = "\n".join(
-        "\n".join(file_map.get(p, []))
+        "\n".join(file_map.get(p, [])[:600])
         for p in sorted(file_map.keys())
-        if not Path(p).name.lower().startswith("readme")
+        if not _is_junk_path(p) and not Path(p).name.lower().startswith("readme")
     )
     import_blob = " ".join(imports)
     combined = f"{import_blob}\n{all_code_blob}"
 
-    # Pick most substantive implementation file (non-header) as default anchor
     impl_files = [
         p
         for p in source_files
@@ -707,7 +1029,6 @@ def _extract_false_premise_anchors(
     default_anchor = anchor_pool_sorted[0]
     default_end = min(30, max(1, len(file_map.get(default_anchor, []))))
 
-    # Prefer storage-like file for DB false-premise if present
     storage_anchor = next(
         (
             p
@@ -777,7 +1098,6 @@ def _extract_commit_diffs(
     target_commits: list[CommitInfo] = []
     seen_shas: set[str] = set()
 
-    # 1. Prioritize bugfix commits first
     for c in bugfix_commits:
         if c.sha not in seen_shas:
             target_commits.append(c)
@@ -785,7 +1105,6 @@ def _extract_commit_diffs(
         if len(target_commits) >= max_commits:
             break
 
-    # 2. Fill remaining slots with real modification commits (lines both deleted and added, skip root commit)
     oldest_sha = commits[-1].sha if len(commits) > 1 else ""
     if len(target_commits) < max_commits:
         mod_candidates = [
@@ -797,7 +1116,6 @@ def _extract_commit_diffs(
             and c.added > 0
             and any(_is_meaningful_code_path(fp) and not _is_test_file(fp) for fp in c.files)
         ]
-        # Prefer focused edits over huge rewrites (easier to probe cleanly)
         mod_candidates.sort(key=lambda c: (abs(c.added + c.deleted - 25), c.sha))
         for c in mod_candidates:
             target_commits.append(c)
@@ -839,7 +1157,6 @@ def _extract_commit_diffs(
                 in_hunk = False
                 return
             if _is_meaningful_code_path(cur_path) and (cur_removed or cur_added):
-                # Ignore pure whitespace/comment-only churn if there is no real code change
                 meaningful_changes = [
                     ln for ln in (cur_removed + cur_added) if ln.strip()
                 ]
@@ -924,7 +1241,6 @@ def _extract_commit_diffs(
 
         _flush_hunk()
 
-    # Deterministic priority sort: bugfix non-test hunks with both removed & added lines first
     hunks.sort(
         key=lambda h: (
             0 if h.is_bugfix else 1,
@@ -1017,6 +1333,7 @@ def _extract_code_signals(
     str | None,
     str,
     list[InjectionHit],
+    int,
 ]:
     lang_counts: Counter[str] = Counter()
     source_files: list[str] = []
@@ -1028,9 +1345,18 @@ def _extract_code_signals(
     hits: list[InjectionHit] = []
     readme_path: str | None = None
     readme_sanitized = ""
+    skipped_junk = 0
 
     for rel_path in sorted(file_map.keys()):
+        if _is_junk_path(rel_path):
+            skipped_junk += 1
+            continue
+
         lines = file_map[rel_path]
+        if _is_minified_or_huge(lines):
+            skipped_junk += 1
+            continue
+
         ext = Path(rel_path).suffix.lower()
 
         if Path(rel_path).name.lower().startswith("readme") and readme_path is None:
@@ -1040,7 +1366,6 @@ def _extract_code_signals(
             )
             hits.extend(r_hits)
 
-        # Scan all text files for embedded prompt injections (comments, docs, etc.)
         if rel_path != readme_path:
             _, file_hits = scan_and_quarantine(
                 "\n".join(lines), source=f"{repo_name}:{rel_path}"
@@ -1051,6 +1376,17 @@ def _extract_code_signals(
         if not lang:
             continue
 
+        if ext == ".ipynb":
+            nb_syms, nb_imports, nb_loc = _extract_ipynb_signals(rel_path, lines)
+            if nb_loc == 0:
+                continue
+            total_loc += nb_loc
+            lang_counts[lang] += nb_loc
+            source_files.append(rel_path)
+            imports_set.update(nb_imports)
+            symbols.extend(nb_syms)
+            continue
+
         total_loc += len(lines)
         lang_counts[lang] += len(lines)
         if _is_test_file(rel_path):
@@ -1058,9 +1394,19 @@ def _extract_code_signals(
         else:
             source_files.append(rel_path)
 
+        # Use exact Python AST when parsing .py files; regex fallback for SyntaxError or other languages
+        if ext == ".py":
+            ast_res = _extract_python_ast_signals(rel_path, lines)
+            if ast_res is not None:
+                py_syms, py_imps, py_consts = ast_res
+                symbols.extend(py_syms)
+                imports_set.update(py_imps)
+                if len(constants) < 40:
+                    constants.extend(py_consts[: max(0, 40 - len(constants))])
+                continue
+
         file_sym_lines: list[tuple[str, int]] = []
         for idx, line in enumerate(lines, start=1):
-            # Imports
             for imp_re in _IMPORT_PATTERNS:
                 m = imp_re.search(line)
                 if m:
@@ -1071,16 +1417,14 @@ def _extract_code_signals(
                             imports_set.add(cleaned)
                     break
 
-            # Symbols
             for sym_re in _SYMBOL_PATTERNS:
                 m = sym_re.match(line)
                 if m:
                     sym_name = m.group(1)
-                    if sym_name not in {"if", "for", "while", "switch", "catch", "return"}:
+                    if sym_name not in {"if", "for", "while", "switch", "catch", "return", "else"}:
                         file_sym_lines.append((sym_name, idx))
                     break
 
-            # Hardcoded uppercase constants (numeric)
             mc = _MAGIC_CONST_RE.match(line)
             if mc and len(constants) < 40:
                 constants.append(
@@ -1092,7 +1436,6 @@ def _extract_code_signals(
                     )
                 )
 
-        # Approximate symbol line spans deterministically
         for i, (sym_name, start_l) in enumerate(file_sym_lines):
             next_start = file_sym_lines[i + 1][1] - 1 if i + 1 < len(file_sym_lines) else len(lines)
             end_l = max(start_l, min(next_start, start_l + 60))
@@ -1109,6 +1452,7 @@ def _extract_code_signals(
         readme_path,
         readme_sanitized,
         hits,
+        skipped_junk,
     )
 
 
@@ -1137,7 +1481,7 @@ def analyze_repository(
     build_info: dict[str, Any],
     vault: EvidenceVault,
 ) -> RepoForensics:
-    """Run full deterministic forensics on a single repository."""
+    """Run full deterministic forensics + BM25 indexing on a single repository."""
     repo_name = repo_info["name"]
     repo_path = repo_info["path"]
     repo_url = repo_info.get("url", "")
@@ -1156,11 +1500,11 @@ def analyze_repository(
         readme_path,
         readme_sanitized,
         code_hits,
+        skipped_junk,
     ) = _extract_code_signals(repo_name, file_map)
 
     primary_lang = next(iter(languages.keys()), "Unknown")
 
-    # Commit span & bulk commit ratio
     if len(commits) >= 2:
         timestamps = [c.timestamp for c in commits if c.timestamp > 0]
         span_hours = round((max(timestamps) - min(timestamps)) / 3600.0, 2) if timestamps else 0.0
@@ -1173,7 +1517,6 @@ def analyze_repository(
 
     bugfix_commits = [c for c in commits if _BUGFIX_MSG_RE.search(c.subject)]
 
-    # Real `git show --unified=3` diff extraction on bugfix & modification commits
     diff_hunks, diff_hits = _extract_commit_diffs(
         repo_name=repo_name,
         repo_path=repo_path,
@@ -1183,7 +1526,6 @@ def analyze_repository(
         symbols=symbols,
     )
 
-    # Deep Code Intelligence: Cross-file call graph, commit evolution, untested blind spots, & false-premise anchors
     call_edges = _extract_cross_file_call_graph(source_files, file_map, symbols)
     commit_evolutions = _extract_commit_evolutions(commits, source_files, diff_hunks)
     untested_symbols = _extract_untested_symbols(source_files, test_files, file_map, symbols)
@@ -1191,17 +1533,18 @@ def analyze_repository(
         primary_lang, source_files, imports, file_map, symbols
     )
 
+    # Pre-compile deterministic BM25 index over clean source & test files for compact LLM/off-script retrieval
+    bm25_index = CodeBM25Index.build(source_files + test_files, file_map)
+
     all_hits = git_hits + code_hits + diff_hits
 
-    # File edit frequency hotspots (excluding README/lockfiles)
     file_touch_counts: Counter[str] = Counter()
     for c in commits:
         for f in c.files:
-            if not Path(f).name.lower().startswith("readme"):
+            if not _is_junk_path(f) and not Path(f).name.lower().startswith("readme"):
                 file_touch_counts[f] += 1
     hotspots = sorted(file_touch_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
 
-    # Build & run logs + exact error code contexts
     b_texts = vault.build_texts.get(repo_name, {})
     build_errors, _ = _extract_log_highlights(b_texts.get("build_log", ""))
     run_errors, run_summaries = _extract_log_highlights(b_texts.get("run_output", ""))
@@ -1216,7 +1559,6 @@ def analyze_repository(
     build_exit = int(build_info.get("build_exit_code", -1))
     run_exit = build_info.get("run_exit_code")
 
-    # Build transparent heuristic entries matching REPORT_FORMAT.md
     heuristics: list[dict[str, Any]] = [
         {
             "name": f"Largest single-commit addition ratio in {repo_name}",
@@ -1293,4 +1635,6 @@ def analyze_repository(
         commit_evolutions=commit_evolutions,
         untested_symbols=untested_symbols,
         false_premise_anchors=false_premise_anchors,
+        bm25_index=bm25_index,
+        skipped_junk_files=skipped_junk,
     )

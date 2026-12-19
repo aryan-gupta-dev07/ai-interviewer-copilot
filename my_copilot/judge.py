@@ -1,4 +1,4 @@
-"""Neuro-symbolic fluency-neutral answer evaluator (2-speed routing + Local LLM + deterministic engine), belief graph, live notes, and report builder."""
+"""Neuro-symbolic fluency-neutral answer evaluator (2-speed routing + BM25 context + Local LLM + deterministic engine), belief graph, live notes, and report builder."""
 
 from __future__ import annotations
 
@@ -506,7 +506,7 @@ class InterviewJudge:
             if h.enclosing_symbol and len(h.enclosing_symbol) >= 3 and h.enclosing_symbol.lower() not in _GENERIC_CODE_TERMS:
                 terms.add(h.enclosing_symbol.lower())
         for err_ln in f.build_error_lines[:5]:
-            for tok in re.findall(r"[A-Za-z0-9_.-]+\.(?:hpp|h|cpp|c|py|java|js|ts)\b", err_ln):
+            for tok in re.findall(r"[A-Za-z0-9_.-]+\.(?:hpp|h|cpp|c|py|java|js|ts|go|rs)\b", err_ln):
                 terms.add(tok.lower())
 
         # Extract true code identifiers only (comments, docstrings, string literals, and README skipped)
@@ -534,8 +534,10 @@ class InterviewJudge:
         proj_name: str,
         probe_ev: list[dict[str, Any]],
         active_probe: ProbeQuestion | None = None,
+        question: str = "",
+        answer: str = "",
     ) -> tuple[str, str]:
-        """Pack compact, real code, diff, & build ground truth for the local LLM rubric judge."""
+        """Pack ultra-compact probe-anchored + BM25 code & build ground truth for fast local LLM judging."""
         proj = next((p for p in self.projects if p.name == proj_name), None)
         if not proj or not proj.repo:
             return "No linked repository for this project.", "No build logs available."
@@ -550,32 +552,54 @@ class InterviewJudge:
 
         if f:
             code_parts.append(
-                f"Repo: {repo} | Primary language: {f.primary_language} | "
-                f"Commits: {len(f.commits)} | Bulk commit ratio: {f.bulk_commit_ratio}"
+                f"Repo: {repo} | Lang: {f.primary_language} | "
+                f"Commits: {len(f.commits)} | Bulk ratio: {f.bulk_commit_ratio}"
             )
-            code_parts.append(f"All files: {', '.join(sorted(file_map.keys())[:25])}")
-            code_parts.append(f"Imports: {', '.join(f.imports[:25]) or 'none'}")
+            code_parts.append(f"Files: {', '.join(sorted(file_map.keys())[:20])}")
+            code_parts.append(f"Imports: {', '.join(f.imports[:20]) or 'none'}")
 
-        included_paths: set[str] = set()
+        included_ranges: list[tuple[str, int, int]] = []
+
+        def _overlaps(path: str, s_l: int, e_l: int) -> bool:
+            return any(p == path and not (e_l < s or s_l > e) for p, s, e in included_ranges)
+
+        # 1. Tight probe-anchored code snippet (up to 22 lines per anchor)
         for ev in probe_ev:
             if ev.get("type") == "code" and ev.get("repo") == repo:
                 fpath = str(ev.get("path", ""))
-                if fpath in file_map and fpath not in included_paths:
+                if fpath in file_map:
                     lines = file_map[fpath]
                     s_line = max(1, int(ev.get("start_line", 1)) - 2)
-                    e_line = min(len(lines), int(ev.get("end_line", 25)) + 3)
-                    snippet = "\n".join(
-                        f"{ln}: {lines[ln - 1]}" for ln in range(s_line, min(e_line + 1, s_line + 32))
-                    )
-                    code_parts.append(f"--- {fpath} (lines {s_line}-{e_line}) ---\n{snippet}")
-                    included_paths.add(fpath)
+                    e_line = min(len(lines), int(ev.get("end_line", 22)) + 2, s_line + 21)
+                    if not _overlaps(fpath, s_line, e_line):
+                        snippet = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(s_line, e_line + 1))
+                        code_parts.append(f"--- {fpath} (lines {s_line}-{e_line}) ---\n{snippet}")
+                        included_ranges.append((fpath, s_line, e_line))
+                        if len(included_ranges) >= 2:
+                            break
 
-        if not included_paths and f and f.source_files:
+        # 2. BM25 query-driven retrieval using question + candidate answer (fetches exact lines mentioned by candidate)
+        if f and f.bm25_index is not None:
+            bm25_query = f"{question} {answer}".strip()
+            if bm25_query:
+                for hit in f.bm25_index.search(bm25_query, top_k=2):
+                    if _overlaps(hit.path, hit.start_line, hit.end_line):
+                        continue
+                    code_parts.append(
+                        f"--- BM25 match: {hit.path} (lines {hit.start_line}-{hit.end_line}) ---\n{hit.snippet}"
+                    )
+                    included_ranges.append((hit.path, hit.start_line, hit.end_line))
+                    if len(included_ranges) >= 3:
+                        break
+
+        # 3. Fallback if neither probe nor BM25 returned a snippet
+        if not included_ranges and f and f.source_files:
             fpath = f.source_files[0]
             if fpath in file_map:
                 lines = file_map[fpath]
-                snippet = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(1, min(len(lines), 30) + 1))
-                code_parts.append(f"--- {fpath} (lines 1-30) ---\n{snippet}")
+                end_l = min(len(lines), 25)
+                snippet = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(1, end_l + 1))
+                code_parts.append(f"--- {fpath} (lines 1-{end_l}) ---\n{snippet}")
 
         build_parts: list[str] = []
         if f:
@@ -591,7 +615,7 @@ class InterviewJudge:
             if f.run_summary_lines:
                 build_parts.append("Run summary: " + " | ".join(f.run_summary_lines[:3]))
 
-        return "\n".join(code_parts)[:1800], "\n".join(build_parts)[:450]
+        return "\n".join(code_parts)[:1500], "\n".join(build_parts)[:450]
 
     def _check_cross_turn_beliefs(
         self,
@@ -848,7 +872,6 @@ class InterviewJudge:
                 )
 
             if echoed_hits:
-                # Pure echo + fluff -> Fast Path; non-fluff echo with reasoning -> Smart Path (could be concept-over-spelling dev)
                 route = "fast_path" if (fluff_hits >= 1 or word_count < 10) else "smart_path"
                 return _make(
                     1 if fluff_hits == 0 else None,
@@ -871,7 +894,7 @@ class InterviewJudge:
                 )
 
             if word_count >= 14:
-                # Could be a genuine developer who forgot exact function names -> Smart Path for semantic rescue!
+                # Could be a genuine developer who forgot exact function names -> Smart Path for semantic rescue
                 route = "fast_path" if fluff_hits >= 1 else "smart_path"
                 return _make(
                     1 if fluff_hits == 0 else None,
@@ -983,7 +1006,6 @@ class InterviewJudge:
         if llm_status == "verified" and llm_level is not None:
             fused_level = int(llm_level)
             if len(sym.novel_hits) == 0 and probe_kind not in {"build_failure", "false_premise_trap"} and area != "job_fit":
-                # Cap pure conceptual rescue at Level 3 unless backed by concrete repo symbols
                 fused_level = min(fused_level, 3)
             return (fused_level, "verified", llm_assessment, None if fused_level >= 3 else llm_follow_up, False)
 
@@ -1001,7 +1023,7 @@ class InterviewJudge:
         raw_answer: str,
         active_probe: ProbeQuestion | None,
     ) -> dict[str, Any]:
-        """Evaluate one turn via 2-Speed Neuro-Symbolic Routing (Fast Path Python -> Smart Path LLM Fusion)."""
+        """Evaluate one turn via 2-Speed Neuro-Symbolic Routing (Fast Path Python -> Smart Path BM25+LLM Fusion)."""
         self.vault.record_answer(turn, raw_answer)
 
         clean_answer, inj_hits = scan_and_quarantine(raw_answer, source=f"answer:turn_{turn}")
@@ -1066,7 +1088,6 @@ class InterviewJudge:
             )
             self.fast_path_turns += 1
         elif sym.route == "fast_path" or self.llm is None or not self.llm.is_available:
-            # Fast Path (either deterministically resolved OR running in offline fallback mode)
             if sym.sycophancy_flag:
                 self.sycophancy_bluff_count += 1
             level = sym.level
@@ -1075,8 +1096,14 @@ class InterviewJudge:
             follow_up = sym.follow_up
             self.fast_path_turns += 1
         else:
-            # Smart Path: Invoke Reason-First Binary Rubric LLM with verified symbolic facts, then fuse
-            code_ctx, build_ctx = self._build_llm_contexts(proj_name, probe_ev, active_probe=active_probe)
+            # Smart Path: Invoke Reason-First Binary Rubric LLM with compact BM25 code context + symbolic facts
+            code_ctx, build_ctx = self._build_llm_contexts(
+                proj_name,
+                probe_ev,
+                active_probe=active_probe,
+                question=question,
+                answer=effective_stripped,
+            )
             llm_result = self.llm.evaluate_answer(
                 project_name=proj_name,
                 area=area,
