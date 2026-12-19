@@ -1,0 +1,21 @@
+{
+  "notes_after_each_turn": true,
+  "turns": [
+    {
+      "question": null,
+      "answer": "In src/table.cpp line 5, #include \"core.hpp\" fails because I renamed the shared header and forgot to update that include path before pushing. I would update the include to the actual header name and add a CI make check."
+    },
+    {
+      "question": null,
+      "answer": "In pagesim, main passes the trace filename to read_trace in src/trace.cpp which parses page access integers into a vector; if the file is missing or empty, the vector is empty so simulation reports zero page faults instead of failing fast."
+    },
+    {
+      "question": null,
+      "answer": "For debugging in emberkv, src/wal.cpp validates length-prefixed records with CRC-32 checksums on replay so truncated tail writes after a crash are caught cleanly; I would extend it with AddressSanitizer and a deterministic crash-recovery fuzz test."
+    },
+    {
+      "question": null,
+      "answer": "We store keys in an open addressing array with deleted slot markers and resize once too many markers pile up so lookups never spin forever, and for 100x scale I would shard key ranges across multiple tables."
+    }
+  ]
+}

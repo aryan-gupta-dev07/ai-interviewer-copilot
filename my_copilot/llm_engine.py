@@ -281,6 +281,10 @@ def _as_bool(value: Any) -> bool:
         return value.strip().lower() in {"true", "yes", "1"}
     return bool(value)
 
+# Process-level read-only weight cache: prevents VRAM OOM across harness repro (run1+run2) and multi-candidate loops.
+# KV cache is explicitly reset before every call in _chat_json() to preserve strict determinism.
+_MODEL_CACHE: dict[tuple[str, int, int, bool], Any] = {}
+
 
 class LocalLLMEngine:
     """Lazy-loaded local GGUF runner with T4 GPU offload, Reason-First Binary Rubric JSON, and strict determinism."""
@@ -311,18 +315,27 @@ class LocalLLMEngine:
             self.backend_status = "no_model_found_fallback"
             return False
 
-        try:
-            from llama_cpp import Llama  # type: ignore
-        except Exception:
-            self.backend_status = "llama_cpp_not_installed_fallback"
-            return False
-
         n_ctx = int(os.environ.get("COPILOT_N_CTX", "4096"))
         n_gpu_layers = int(os.environ.get("COPILOT_GPU_LAYERS", "-1"))
         n_batch = int(os.environ.get("COPILOT_N_BATCH", "512"))
         n_threads = int(os.environ.get("COPILOT_N_THREADS", str(max(2, min(8, os.cpu_count() or 4)))))
         # Default flash_attn OFF for strict bit-reproducible CUDA `repro` runs; opt-in via COPILOT_FLASH_ATTN=1
         use_flash_attn = os.environ.get("COPILOT_FLASH_ATTN", "0").strip().lower() in {"1", "true", "yes"}
+
+        cache_key = (str(Path(resolved).resolve()), n_ctx, n_gpu_layers, use_flash_attn)
+        cached = _MODEL_CACHE.get(cache_key)
+        if cached is not None:
+            self._llm = cached
+            self.model_path = resolved
+            self._is_qwen3 = "qwen3" in Path(resolved).name.lower()
+            self.backend_status = f"loaded:{Path(resolved).name}"
+            return True
+
+        try:
+            from llama_cpp import Llama  # type: ignore
+        except Exception:
+            self.backend_status = "llama_cpp_not_installed_fallback"
+            return False
 
         base_kwargs: dict[str, Any] = {
             "model_path": resolved,
@@ -343,6 +356,7 @@ class LocalLLMEngine:
             else:
                 self._llm = Llama(**base_kwargs)
 
+            _MODEL_CACHE[cache_key] = self._llm
             self.model_path = resolved
             self._is_qwen3 = "qwen3" in Path(resolved).name.lower()
             self.backend_status = f"loaded:{Path(resolved).name}"
