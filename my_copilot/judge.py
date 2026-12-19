@@ -214,39 +214,40 @@ _CODE_EXTS = frozenset(
 
 _GENERIC_CODE_TERMS = frozenset(
     {
-        "about", "abstraction", "across", "add", "after", "all", "also", "and", "answer", "any",
-        "app", "architecture", "are", "arg", "args", "async", "auto", "avoid", "back", "batch",
-        "because", "been", "before", "benchmark", "between", "bool", "bottleneck", "branch",
-        "break", "build", "but", "cache", "can", "candidate", "case", "catch", "change", "changes",
-        "char", "check", "checks", "class", "classic", "clean", "client", "code", "commit",
-        "common", "compilation", "config", "const", "contention", "continue", "could", "count",
-        "create", "critical", "data", "date", "def", "default", "define", "degrade", "delete",
-        "dependencies", "detail", "details", "dir", "does", "done", "each", "edge", "else", "end",
-        "endif", "ensure", "err", "error", "example", "explain", "export", "false", "feature",
-        "file", "files", "first", "fix", "fixed", "for", "format", "from", "func", "function",
-        "generic", "get", "good", "great", "handle", "has", "have", "header", "helper", "here",
-        "high", "ifdef", "ifndef", "import", "include", "incoming", "index", "inline", "input",
-        "inputs", "int", "into", "item", "items", "json", "just", "keep", "key", "keys", "last",
-        "latency", "layer", "left", "len", "let", "line", "lines", "list", "load", "locality",
-        "lock", "log", "long", "low", "made", "main", "maintainability", "make", "map", "max",
-        "memory", "method", "middleware", "min", "miss", "misses", "modern", "modular", "module",
-        "more", "most", "move", "msg", "name", "namespace", "need", "needs", "new", "next", "none",
-        "not", "null", "nullptr", "num", "number", "obj", "only", "open", "option", "options",
-        "order", "other", "out", "output", "override", "parse", "part", "partition", "pass",
-        "path", "pipeline", "placeholder", "pop", "print", "prioritized", "private", "problem",
-        "process", "profile", "project", "protected", "public", "push", "put", "question", "read",
+        "about", "abstraction", "across", "adapt", "add", "after", "all", "also", "and", "answer",
+        "any", "app", "append", "architecture", "are", "arg", "args", "async", "auto", "avoid",
+        "back", "batch", "because", "been", "before", "benchmark", "between", "bool", "bottleneck",
+        "branch", "break", "build", "but", "cache", "can", "candidate", "case", "catch", "change",
+        "changes", "char", "check", "checks", "class", "classic", "clean", "clear", "client",
+        "close", "code", "commit", "common", "compilation", "config", "const", "contention",
+        "continue", "copy", "could", "count", "create", "critical", "data", "date", "def",
+        "default", "define", "degrade", "delete", "dependencies", "detail", "details", "dir",
+        "does", "done", "each", "edge", "else", "end", "endif", "ensure", "err", "error",
+        "example", "explain", "export", "extend", "false", "feature", "file", "files", "first",
+        "fix", "fixed", "for", "format", "from", "func", "function", "generic", "get", "good",
+        "great", "handle", "has", "have", "header", "helper", "here", "high", "ifdef", "ifndef",
+        "import", "include", "incoming", "index", "inline", "input", "inputs", "int", "into",
+        "item", "items", "json", "just", "keep", "key", "keys", "last", "latency", "layer",
+        "left", "len", "let", "line", "lines", "list", "load", "locality", "lock", "log", "long",
+        "low", "made", "main", "maintainability", "make", "map", "max", "memory", "method",
+        "middleware", "min", "miss", "misses", "modern", "modular", "module", "more", "most",
+        "move", "msg", "name", "namespace", "need", "needs", "new", "next", "none", "not", "null",
+        "nullptr", "num", "number", "obj", "only", "open", "option", "options", "order", "other",
+        "out", "output", "override", "parse", "part", "partition", "pass", "path", "pipeline",
+        "placeholder", "pop", "print", "prioritized", "private", "problem", "process", "profile",
+        "project", "protected", "public", "push", "put", "question", "raise", "range", "read",
         "reason", "refactor", "remove", "replace", "report", "request", "res", "response",
         "result", "results", "ret", "return", "right", "row", "run", "runtime", "safety", "said",
         "same", "sample", "scale", "scalability", "script", "self", "server", "set", "should",
         "simple", "single", "size", "size_t", "sizeof", "some", "space", "src", "stability",
-        "start", "static", "status", "std", "step", "str", "string", "struct", "structure", "sum",
-        "summary", "super", "switch", "system", "take", "template", "test", "tests", "text",
-        "than", "that", "the", "their", "them", "then", "there", "these", "they", "this",
-        "those", "through", "throughput", "time", "tooling", "top", "true", "try", "type",
+        "start", "static", "status", "std", "step", "str", "string", "strip", "struct",
+        "structure", "sum", "summary", "super", "switch", "system", "take", "template", "test",
+        "tests", "text", "than", "that", "the", "their", "them", "then", "there", "these", "they",
+        "this", "those", "through", "throughput", "time", "tooling", "top", "true", "try", "type",
         "typedef", "typename", "under", "update", "use", "used", "user", "using", "val",
         "validation", "value", "values", "var", "verify", "version", "very", "virtual", "void",
         "was", "were", "what", "when", "where", "which", "while", "will", "with", "work",
-        "workload", "would", "write", "your",
+        "workload", "would", "wrap", "write", "yield", "your",
     }
 )
 
@@ -294,13 +295,22 @@ def _extract_code_identifiers(path: str, lines: list[str]) -> set[str]:
     return out
 
 
-def _extract_question_echo_terms(question: str, repo_name: str, primary_lang: str) -> set[str]:
-    """Collect tokens already given in the question so repeating them is not mistaken for novel grounding."""
+def _extract_question_echo_terms(
+    question: str,
+    repo_name: str,
+    primary_lang: str,
+    proj_name: str = "",
+) -> set[str]:
+    """Collect all tokens & path segments already given in the question so echoing them never counts as novel grounding."""
     echo: set[str] = set()
-    if repo_name:
-        echo.add(repo_name.lower())
-    if primary_lang:
-        echo.add(primary_lang.lower())
+    for raw_lbl in (repo_name, primary_lang, proj_name):
+        if not raw_lbl:
+            continue
+        rl = raw_lbl.lower()
+        echo.add(rl)
+        for seg in re.split(r"[^a-z0-9]+", rl):
+            if len(seg) >= 2:
+                echo.add(seg)
 
     q_low = question.lower()
     for tok in re.findall(r"[a-z0-9_./+#-]+", q_low):
@@ -309,10 +319,13 @@ def _extract_question_echo_terms(question: str, repo_name: str, primary_lang: st
             continue
         echo.add(clean)
         if "/" in clean:
-            base = clean.split("/")[-1]
-            echo.add(base)
-            if "." in base:
-                echo.add(base.rsplit(".", 1)[0])
+            for part in clean.split("/"):
+                part = part.strip()
+                if len(part) < 2:
+                    continue
+                echo.add(part)
+                if "." in part:
+                    echo.add(part.rsplit(".", 1)[0])
         elif "." in clean:
             echo.add(clean.rsplit(".", 1)[0])
     return echo
@@ -344,7 +357,6 @@ def _extract_factual_beliefs(text: str) -> dict[str, str]:
             continue
         for dim, stance, pat in _BELIEF_PATTERNS:
             if pat.search(c):
-                # Prefer explicit negation stance if both somehow appear in the same clause
                 if dim not in beliefs or stance in {"single_threaded", "no_external_db", "local_cli"}:
                     beliefs[dim] = stance
     return beliefs
@@ -412,7 +424,6 @@ class InterviewJudge:
             if c.get("status") == "contradicted"
         )
 
-        # Track technologies explicitly contradicted by main-branch repo inspection per project
         self.missing_tech_by_project: dict[str, set[str]] = {}
         for bp in (brief_projects or []):
             pname = str(bp.get("name", ""))
@@ -435,7 +446,6 @@ class InterviewJudge:
         self.cross_turn_contradictions: int = 0
         self.fast_path_turns: int = 0
         self.smart_path_turns: int = 0
-        # Cross-turn belief graph: project -> dimension -> (stance, turn_no, verbatim_quote)
         self.beliefs_by_project: dict[str, dict[str, tuple[str, int, str]]] = {}
         self._repo_terms_cache: dict[str, set[str]] = {}
 
@@ -509,7 +519,6 @@ class InterviewJudge:
             for tok in re.findall(r"[A-Za-z0-9_.-]+\.(?:hpp|h|cpp|c|py|java|js|ts|go|rs)\b", err_ln):
                 terms.add(tok.lower())
 
-        # Extract true code identifiers only (comments, docstrings, string literals, and README skipped)
         file_map = self.vault.repo_files.get(proj.repo, {})
         for path in (list(f.source_files[:15]) + list(f.test_files[:8])):
             p_low = path.lower()
@@ -524,7 +533,6 @@ class InterviewJudge:
                 if "_" in tok or any(c.isupper() for c in tok[1:]) or len(tl) >= 4 or tl in {"crc", "wal", "lru", "p95", "tag", "sql", "csv"}:
                     terms.add(tl)
 
-        # Never treat contradicted/missing resume technologies as valid grounding for this repo
         terms -= self.missing_tech_by_project.get(proj_name, set())
         self._repo_terms_cache[proj_name] = terms
         return terms
@@ -563,7 +571,6 @@ class InterviewJudge:
         def _overlaps(path: str, s_l: int, e_l: int) -> bool:
             return any(p == path and not (e_l < s or s_l > e) for p, s, e in included_ranges)
 
-        # 1. Tight probe-anchored code snippet (up to 22 lines per anchor)
         for ev in probe_ev:
             if ev.get("type") == "code" and ev.get("repo") == repo:
                 fpath = str(ev.get("path", ""))
@@ -578,7 +585,6 @@ class InterviewJudge:
                         if len(included_ranges) >= 2:
                             break
 
-        # 2. BM25 query-driven retrieval using question + candidate answer (fetches exact lines mentioned by candidate)
         if f and f.bm25_index is not None:
             bm25_query = f"{question} {answer}".strip()
             if bm25_query:
@@ -592,7 +598,6 @@ class InterviewJudge:
                     if len(included_ranges) >= 3:
                         break
 
-        # 3. Fallback if neither probe nor BM25 returned a snippet
         if not included_ranges and f and f.source_files:
             fpath = f.source_files[0]
             if fpath in file_map:
@@ -664,7 +669,7 @@ class InterviewJudge:
         primary_lang = f.primary_language if f else ""
 
         repo_terms = self._collect_repo_terms(proj_name)
-        echo_terms = _extract_question_echo_terms(question, repo_name, primary_lang)
+        echo_terms = _extract_question_echo_terms(question, repo_name, primary_lang, proj_name=proj_name)
         ans_lower = effective.lower()
 
         grounded_hits = sorted(t for t in repo_terms if len(t) >= 3 and _matches_term(t, ans_lower))
@@ -839,7 +844,7 @@ class InterviewJudge:
             )
 
         # 4. Anti-AI Question-Echo & Generic Fluff Gate -> FAST PATH (blocks small-LLM fluency inflation)
-        if fluff_hits >= 2 and len(novel_hits) < 2:
+        if (fluff_hits >= 2 and len(novel_hits) < 2) or (fluff_hits >= 3 and len(novel_hits) < 3):
             return _make(
                 None,
                 "unclear",
@@ -850,7 +855,6 @@ class InterviewJudge:
             )
 
         if len(novel_hits) == 0:
-            # Valid exception: direct, non-fluff build-failure root-cause diagnosis
             if is_build_q and has_build_fix and fluff_hits == 0 and grounded_hits:
                 if has_reasoning and has_extension:
                     return _make(
@@ -882,7 +886,6 @@ class InterviewJudge:
                     "echo_only_fast" if route == "fast_path" else "echo_check_semantic",
                 )
 
-            # Uncovered JD design questions may legitimately lack repo identifiers if non-fluff and concrete
             if area == "job_fit" and has_reasoning and has_extension and fluff_hits == 0 and word_count >= 16:
                 return _make(
                     3,
@@ -894,7 +897,6 @@ class InterviewJudge:
                 )
 
             if word_count >= 14:
-                # Could be a genuine developer who forgot exact function names -> Smart Path for semantic rescue
                 route = "fast_path" if fluff_hits >= 1 else "smart_path"
                 return _make(
                     1 if fluff_hits == 0 else None,
@@ -968,7 +970,6 @@ class InterviewJudge:
         llm_syc = bool(llm_res.get("sycophancy_caught", False))
         llm_contra = bool(llm_res.get("contradiction_caught", False))
 
-        # 1. LLM caught subtle fabrication, false-premise agreement, or code-level contradiction
         if llm_syc or llm_contra or llm_status == "contradicted":
             return (
                 None,
@@ -978,7 +979,6 @@ class InterviewJudge:
                 llm_syc,
             )
 
-        # 2. Anti-fluff guard: block fluency inflation if AI fluff is present with zero novel identifiers
         if (
             llm_status == "verified"
             and sym.fluff_hits >= 1
@@ -994,7 +994,6 @@ class InterviewJudge:
                 False,
             )
 
-        # 3. Terse/broken-English genuine developer floor protection (no contradiction + strong novel grounding)
         if sym.status == "verified" and sym.level is not None and sym.fluff_hits == 0:
             if llm_status == "verified" and llm_level is not None:
                 fused_level = max(int(llm_level), int(sym.level))
@@ -1002,14 +1001,12 @@ class InterviewJudge:
             if sym.level >= 3 and len(sym.novel_hits) >= 1:
                 return (int(sym.level), "verified", sym.assessment, None, False)
 
-        # 4. Concept-over-spelling rescue: genuine dev explained real mechanism without recalling exact identifiers
         if llm_status == "verified" and llm_level is not None:
             fused_level = int(llm_level)
             if len(sym.novel_hits) == 0 and probe_kind not in {"build_failure", "false_premise_trap"} and area != "job_fit":
                 fused_level = min(fused_level, 3)
             return (fused_level, "verified", llm_assessment, None if fused_level >= 3 else llm_follow_up, False)
 
-        # 5. Conservative unclear merge
         final_level = llm_level if llm_level is not None else sym.level
         if llm_status != "verified" and sym.status != "verified":
             return (final_level, "unclear", llm_assessment, llm_follow_up or sym.follow_up, False)
@@ -1037,7 +1034,6 @@ class InterviewJudge:
         probe_kind = active_probe.probe_kind if active_probe else "standard"
         ground_truth_hint = active_probe.ground_truth_hint if active_probe else ""
 
-        # Carry forward trap probe_kind on urgent follow-up turns probing the same missing/absent feature
         if probe_kind not in {"sycophancy_trap", "false_premise_trap"} and self.turns:
             prev = self.turns[-1]
             q_low = question.lower()
@@ -1052,7 +1048,6 @@ class InterviewJudge:
         stripped = clean_answer.strip()
         effective_stripped = _QUARANTINE_MARKER_RE.sub("", stripped).strip()
 
-        # STEP 1: Always run deterministic symbolic analysis first (~2ms, 0 GPU)
         sym = self._analyze_symbolic(
             turn,
             proj_name,
@@ -1064,7 +1059,6 @@ class InterviewJudge:
             ground_truth_hint=ground_truth_hint,
         )
 
-        # STEP 2: Check Cross-Turn Belief Graph BEFORE spending GPU compute (immediate Fast Path if contradicted)
         ct_hit: tuple[str, int, str] | None = None
         if not inj_hits and effective_stripped and quote:
             ct_hit = self._check_cross_turn_beliefs(turn, proj_name, effective_stripped, quote)
@@ -1096,7 +1090,6 @@ class InterviewJudge:
             follow_up = sym.follow_up
             self.fast_path_turns += 1
         else:
-            # Smart Path: Invoke Reason-First Binary Rubric LLM with compact BM25 code context + symbolic facts
             code_ctx, build_ctx = self._build_llm_contexts(
                 proj_name,
                 probe_ev,

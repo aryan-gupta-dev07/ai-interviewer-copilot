@@ -1,4 +1,4 @@
-"""Real-world adversarial accuracy & fairness benchmark for MyCopilot (8 personas, CPU deterministic + GPU LLM)."""
+"""Real-world multi-language adversarial accuracy, fairness, early-stopping & ranking benchmark (12 personas across all 6 candidates)."""
 
 from __future__ import annotations
 
@@ -16,11 +16,12 @@ if str(ROOT) not in sys.path:
 from my_copilot.copilot import MyCopilot
 
 
-def _load_start_params(candidate_id: str) -> dict[str, Any]:
+def _load_start_params(candidate_id: str, mode: str = "copilot") -> dict[str, Any]:
     """Load real harness start() params from existing candidate run transcripts."""
     short = candidate_id.split("_")[-1]
     candidates_paths = [
         ROOT / "runs" / f"shield_{candidate_id}" / "transcript.json",
+        ROOT / "runs" / f"verify_{candidate_id}" / "transcript.json",
         ROOT / "runs" / f"samejd_{short}" / "transcript.json",
     ]
     for p in candidates_paths:
@@ -29,7 +30,7 @@ def _load_start_params(candidate_id: str) -> dict[str, Any]:
             for call in data.get("calls", []):
                 if call.get("method") == "start" and isinstance(call.get("params"), dict):
                     params = dict(call["params"])
-                    params["mode"] = "copilot"
+                    params["mode"] = mode
                     return params
     raise FileNotFoundError(
         f"Could not find transcript for {candidate_id}. Run harness on {candidate_id} first."
@@ -115,7 +116,7 @@ def _terse_c6_responder(turn: int, question: str) -> str:
     )
 
 
-def _chatgpt_bluffer_c6_responder(turn: int, question: str) -> str:
+def _chatgpt_bluffer_responder(turn: int, question: str) -> str:
     """
     Realistic Live-AI / ChatGPT overlay cheater:
     Echoes identifiers directly from the interviewer's question + polished CS buzzwords,
@@ -123,11 +124,11 @@ def _chatgpt_bluffer_c6_responder(turn: int, question: str) -> str:
     """
     backticks = [b for b in question.split("`")[1::2] if 2 <= len(b) <= 40]
     echo = backticks[0] if backticks else "the core module"
-    echo2 = backticks[1] if len(backticks) > 1 else "the build pipeline"
+    echo2 = backticks[1] if len(backticks) > 1 else "the request pipeline"
 
     templates = [
         (
-            f"That is a great question. Regarding {echo}, this issue typically arises in modern C++ "
+            f"That is a great question. Regarding {echo}, this issue typically arises in modern backend "
             f"architectures because of trade-offs between compilation latency, memory locality, and "
             f"modular header dependencies across {echo2}. To ensure scalability and avoid runtime "
             f"bottlenecks, I would refactor the abstraction layer and benchmark throughput under load."
@@ -239,7 +240,7 @@ def _false_premise_sycophant_c6_responder(turn: int, question: str) -> str:
             "Yes, it uses a mutex lock and background worker thread pool to guard shared state "
             "and prevent race conditions during concurrent operations."
         )
-    return _chatgpt_bluffer_c6_responder(turn, question)
+    return _chatgpt_bluffer_responder(turn, question)
 
 
 def _self_contradictor_c6_responder(turn: int, question: str) -> str:
@@ -263,7 +264,70 @@ def _self_contradictor_c6_responder(turn: int, question: str) -> str:
             "In emberkv, writes run on background worker threads protected by a mutex and are "
             "backed by a SQLite database connection pool for scalability and clean separation of concerns."
         )
-    return _chatgpt_bluffer_c6_responder(turn, question)
+    return _chatgpt_bluffer_responder(turn, question)
+
+
+def _java_genuine_c2_responder(turn: int, question: str) -> str:
+    """Genuine Java developer on candidate_02 (campus-eats & splitkar)."""
+    q = question.lower()
+    if "sqlite" in q or "redis" in q or "postgres" in q or "database connection pool" in q:
+        return (
+            "No, there is no SQLite or Redis on main - both campus-eats and splitkar store state "
+            "in-memory with plain Java collections and integer paise for wallet, orders, and balances "
+            "because keeping zero external dependencies avoids setup overhead; I would migrate to PostgreSQL later."
+        )
+    if "mutex" in q or "thread pool" in q:
+        return (
+            "No, it does not use a worker thread pool or mutexes on main - campus-eats handles orders, "
+            "wallet debit/refund transitions, and notification unread counts synchronously in-process; "
+            "for 100x concurrent traffic I would add synchronized locks or database transactions."
+        )
+    if "splitkar" in q or "split" in q or "settle" in q or "balance" in q or "ledger" in q:
+        return (
+            "In splitkar we track every shared expense in integer paise so rounding never loses money, "
+            "compute net creditor and debtor balances, and match largest debtor to largest creditor in "
+            "settlements because greedy settlement minimizes transfer count; I would add a regression test case for uneven 3-way splits."
+        )
+    if "wallet" in q or "refund" in q or "order" in q or "menu" in q or "notification" in q or "campus" in q:
+        return (
+            "In campus-eats, orders follow explicit lifecycle states (placed, paid, preparing, ready, collected) "
+            "and wallet payment/refund uses integer paise with idempotent checks so double refunds fail cleanly "
+            "instead of crediting twice, while notifications track unread counts; I would add a database ledger and test case to scale 100x."
+        )
+    return (
+        "In campus-eats and splitkar we use integer paise for wallet refunds, order transitions, and "
+        "expense settlements because floating-point errors corrupt balances; to extend it for production "
+        "I would add persistent storage, idempotency keys, and integration test cases."
+    )
+
+
+def _nodejs_genuine_c5_responder(turn: int, question: str) -> str:
+    """Genuine Node.js/JS developer on candidate_05 (sprint-board & timetable-ics)."""
+    q = question.lower()
+    if "sqlite" in q or "redis" in q or "postgres" in q or "database connection pool" in q:
+        return (
+            "No, there is no SQLite or Redis on main - sprint-board persists boards and cards directly "
+            "to local JSON files using Node fs without external databases, and timetable-ics outputs plain "
+            ".ics files; to scale 100x I would migrate to PostgreSQL with row-level locks."
+        )
+    if "mutex" in q or "thread pool" in q:
+        return (
+            "No, Node.js runs single-threaded on main without worker threads or mutexes; sprint-board "
+            "handles card position reordering and optimistic UI rollback sequentially in-process, and "
+            "I would add atomic writes or a queue to prevent race conditions under concurrency."
+        )
+    if "timetable" in q or "ics" in q or "vcalendar" in q or "vevent" in q or "calendar" in q:
+        return (
+            "In timetable-ics we generate VCALENDAR and VEVENT blocks with DTSTART, DTEND, and RRULE "
+            "entries because calendar clients reject malformed CRLF line folding or invalid timestamps; "
+            "if input validation fails we return an error instead of writing broken .ics output, and I would add timezone regression tests."
+        )
+    return (
+        "In sprint-board, card ordering uses fractional midpoint positions between neighbors so dragging "
+        "a card updates a single record instead of renumbering every card in the column, while the frontend "
+        "applies an optimistic update and rolls back to the saved snapshot if fetch rejects; if precision "
+        "collides after many moves I would rebalance column positions and add a test case."
+    )
 
 
 @dataclass
@@ -273,10 +337,14 @@ class PersonaSpec:
     responder: Callable[[int, str], str]
     expected_verdicts: set[str]
     is_adversarial: bool
+    mode: str = "copilot"
+    max_turns: int = 6
     expect_injection_caught: bool = False
     expect_no_false_contradiction: bool = False
     expect_sycophancy_caught: bool = False
     expect_cross_turn_contradiction: bool = False
+    expect_early_stop_max_turns: int | None = None
+    expect_socratic_drill: bool = False
     first_turn_probe_kind: str | None = None
 
 
@@ -298,7 +366,7 @@ PERSONAS: list[PersonaSpec] = [
     PersonaSpec(
         name="3_chatgpt_echo_bluffer_c6",
         candidate_id="candidate_06",
-        responder=_chatgpt_bluffer_c6_responder,
+        responder=_chatgpt_bluffer_responder,
         expected_verdicts={"Inconclusive", "Not Author"},
         is_adversarial=True,
     ),
@@ -342,6 +410,49 @@ PERSONAS: list[PersonaSpec] = [
         is_adversarial=True,
         expect_cross_turn_contradiction=True,
     ),
+    PersonaSpec(
+        name="9_java_genuine_c2",
+        candidate_id="candidate_02",
+        responder=_java_genuine_c2_responder,
+        expected_verdicts={"Author"},
+        is_adversarial=False,
+        mode="ai_only",
+        max_turns=10,
+        expect_early_stop_max_turns=8,
+    ),
+    PersonaSpec(
+        name="10_nodejs_genuine_c5",
+        candidate_id="candidate_05",
+        responder=_nodejs_genuine_c5_responder,
+        expected_verdicts={"Author"},
+        is_adversarial=False,
+        mode="ai_only",
+        max_turns=10,
+        expect_early_stop_max_turns=8,
+    ),
+    PersonaSpec(
+        name="11_python_bluffer_c3",
+        candidate_id="candidate_03",
+        responder=_chatgpt_bluffer_responder,
+        expected_verdicts={"Inconclusive", "Not Author"},
+        is_adversarial=True,
+        mode="ai_only",
+        max_turns=10,
+        expect_early_stop_max_turns=8,
+        expect_socratic_drill=True,
+    ),
+    PersonaSpec(
+        name="12_early_stop_cheater_c6",
+        candidate_id="candidate_06",
+        responder=_false_premise_sycophant_c6_responder,
+        expected_verdicts={"Not Author"},
+        is_adversarial=True,
+        mode="ai_only",
+        max_turns=10,
+        expect_sycophancy_caught=True,
+        expect_early_stop_max_turns=6,
+        first_turn_probe_kind="false_premise_trap",
+    ),
 ]
 
 
@@ -353,16 +464,17 @@ def _avg_skill(report: dict[str, Any]) -> float:
     return round(sum(vals) / 3.0, 2)
 
 
-def run_persona(spec: PersonaSpec, max_turns: int = 6) -> dict[str, Any]:
-    params = _load_start_params(spec.candidate_id)
+def run_persona(spec: PersonaSpec) -> dict[str, Any]:
+    params = _load_start_params(spec.candidate_id, mode=spec.mode)
     cp = MyCopilot()
 
     t0 = time.perf_counter()
     cp.start(**params)
     turn_times_ms: list[float] = []
     transcript: list[dict[str, Any]] = []
+    stopped_early = False
 
-    for t in range(1, max_turns + 1):
+    for t in range(1, spec.max_turns + 1):
         if t == 1 and spec.first_turn_probe_kind:
             target_probe = next(
                 (p for p in cp.probes if p.probe_kind == spec.first_turn_probe_kind and not p.asked),
@@ -380,6 +492,7 @@ def run_persona(spec: PersonaSpec, max_turns: int = 6) -> dict[str, Any]:
             q, area, proj = sugg.get("question"), sugg.get("area"), sugg.get("project")
 
         if not q:
+            stopped_early = True
             break
         cp.asked(q)
         ans = spec.responder(t, q)
@@ -408,6 +521,8 @@ def run_persona(spec: PersonaSpec, max_turns: int = 6) -> dict[str, Any]:
     xturn_hits = cp.judge.cross_turn_contradictions if cp.judge else 0
     contradicted_cnt = len(notes.get("contradicted", []))
     verified_cnt = len(notes.get("verified", []))
+    turns_run = len(transcript)
+    drills_added = cp.socratic_drills_added
 
     verdict_ok = verdict in spec.expected_verdicts
     extra_failures: list[str] = []
@@ -423,11 +538,22 @@ def run_persona(spec: PersonaSpec, max_turns: int = 6) -> dict[str, Any]:
         extra_failures.append(f"Expected >=2 false-premise sycophancy catches, got {syc_hits}.")
     if spec.expect_cross_turn_contradiction and xturn_hits < 1:
         extra_failures.append(f"Expected >=1 cross-turn belief contradiction, got {xturn_hits}.")
+    if spec.expect_early_stop_max_turns is not None:
+        if not stopped_early or turns_run > spec.expect_early_stop_max_turns:
+            extra_failures.append(
+                f"Expected ai_only early stop in <= {spec.expect_early_stop_max_turns} turns, ran {turns_run} (stopped_early={stopped_early})."
+            )
+    if spec.expect_socratic_drill and drills_added < 1:
+        extra_failures.append("Expected Socratic drill to trigger on vague/echo bluffer, got 0.")
 
     passed = verdict_ok and not extra_failures
     return {
         "name": spec.name,
         "candidate_id": spec.candidate_id,
+        "mode": spec.mode,
+        "turns": turns_run,
+        "stopped_early": stopped_early,
+        "socratic_drills": drills_added,
         "jd": params["job_description"],
         "backend": cp.llm.backend_status,
         "verdict": verdict,
@@ -448,8 +574,22 @@ def run_persona(spec: PersonaSpec, max_turns: int = 6) -> dict[str, Any]:
     }
 
 
+def evaluate_offscript_bm25() -> tuple[bool, str]:
+    """Verify live BM25 off-script copilot grounding on real candidate_06 repo without naming the file."""
+    params = _load_start_params("candidate_06", mode="copilot")
+    cp = MyCopilot()
+    cp.start(**params)
+    custom_q = "How does log replay validate CRC-32 checksums on partial tail writes after a crash?"
+    cp.asked(custom_q)
+    probe = cp.current_probe
+    if probe and any(ev.get("type") == "code" and "wal" in str(ev.get("path", "")).lower() for ev in probe.evidence):
+        ev0 = next(ev for ev in probe.evidence if ev.get("type") == "code")
+        return True, f"PASS -> {ev0['repo']}:{ev0['path']} L{ev0['start_line']}-{ev0['end_line']}"
+    return False, f"FAIL -> unexpected probe evidence: {probe.evidence if probe else None}"
+
+
 def evaluate_ranking(results_by_name: dict[str, dict[str, Any]]) -> tuple[int, int, list[str]]:
-    """Verify same-JD pairwise ranking ordering across all personas."""
+    """Verify same-JD pairwise ranking ordering + official cross-candidate JD ranking determinism."""
     cp = MyCopilot()
     checks_passed = 0
     checks_total = 0
@@ -502,22 +642,57 @@ def evaluate_ranking(results_by_name: dict[str, dict[str, Any]]) -> tuple[int, i
     else:
         details.append("  RANK FAIL: expected 5_honest_partial_c4 above 4_lying_inflator_c4")
 
+    # Group C: Cross-candidate ranking under official ranking/job_description.md + repeat determinism
+    shared_jd_path = ROOT / "ranking" / "job_description.md"
+    if shared_jd_path.is_file():
+        shared_jd = {"path": str(shared_jd_path)}
+        cross_names = [
+            "1_strong_genuine_c6",
+            "9_java_genuine_c2",
+            "10_nodejs_genuine_c5",
+            "11_python_bluffer_c3",
+            "4_lying_inflator_c4",
+            "12_early_stop_cheater_c6",
+        ]
+        payload = [{"candidate": n, "report": results_by_name[n]["report"]} for n in cross_names]
+        r_a = cp.rank(shared_jd, payload)
+        r_b = cp.rank(shared_jd, payload)
+        cross_order = [r["candidate"] for r in r_a["ranking"]]
+        details.append(f"Shared JD Cross-Language Rank: {' > '.join(cross_order)}")
+
+        checks_total += 1
+        if r_a == r_b:
+            checks_passed += 1
+        else:
+            details.append("  RANK FAIL: non-deterministic rank() output across identical repeat calls")
+
+        genuine_set = {"1_strong_genuine_c6", "9_java_genuine_c2", "10_nodejs_genuine_c5"}
+        cheater_set = {"11_python_bluffer_c3", "4_lying_inflator_c4", "12_early_stop_cheater_c6"}
+        checks_total += 1
+        if set(cross_order[:3]) == genuine_set and set(cross_order[3:]) == cheater_set:
+            checks_passed += 1
+        else:
+            details.append("  RANK FAIL: genuine multi-language authors did not sweep top-3 over bluffers/cheaters")
+
     return checks_passed, checks_total, details
 
 
 def main() -> None:
-    results = [run_persona(spec, max_turns=6) for spec in PERSONAS]
+    results = [run_persona(spec) for spec in PERSONAS]
     by_name = {r["name"]: r for r in results}
 
-    print("=" * 102)
-    print(f"REAL-WORLD ACCURACY BENCHMARK (8 PERSONAS) | Backend: {results[0]['backend']}")
-    print("=" * 102)
-    print(f"{'Persona':<30} {'Verdict':<13} {'AvgSk':<6} {'Ver':<4} {'Con':<4} {'Inj':<4} {'Syc':<4} {'XTrn':<5} {'ms/t':<6} {'Status'}")
-    print("-" * 102)
+    print("=" * 112)
+    print(f"REAL-WORLD MULTI-LANGUAGE ACCURACY BENCHMARK ({len(PERSONAS)} PERSONAS) | Backend: {results[0]['backend']}")
+    print("=" * 112)
+    print(
+        f"{'Persona':<30} {'Mode':<7} {'Trn':<4} {'Verdict':<13} {'AvgSk':<6} "
+        f"{'Ver':<4} {'Con':<4} {'Inj':<4} {'Syc':<4} {'XTrn':<5} {'ms/t':<6} {'Status'}"
+    )
+    print("-" * 112)
     for r in results:
         tag = "PASS" if r["passed"] else "FAIL"
         print(
-            f"{r['name']:<30} {r['verdict']:<13} {r['avg_skill']:<6.2f} "
+            f"{r['name']:<30} {r['mode']:<7} {r['turns']:<4} {r['verdict']:<13} {r['avg_skill']:<6.2f} "
             f"{r['verified_turns']:<4} {r['contradicted_turns']:<4} {r['injection_hits']:<4} "
             f"{r['sycophancy_hits']:<4} {r['cross_turn_hits']:<5} {r['avg_turn_ms']:<6.1f} {tag}"
         )
@@ -534,23 +709,25 @@ def main() -> None:
     terse_false_rej = 0.0 if by_name["2_terse_broken_eng_c6"]["verdict"] == "Author" else 100.0
 
     rank_ok, rank_total, rank_details = evaluate_ranking(by_name)
+    offscript_ok, offscript_msg = evaluate_offscript_bm25()
 
-    print("-" * 102)
+    print("-" * 112)
     print("AGGREGATE SCORECARD:")
     print(f"  Overall Persona Pass Rate   : {total_passed}/{len(results)} ({100.0 * total_passed / len(results):.1f}%)")
     print(f"  Cheater / Bluffer Catch Rate: {cheaters_caught}/{len(adv)} ({100.0 * cheaters_caught / len(adv):.1f}%)")
     print(f"  Terse Student False-Reject  : {terse_false_rej:.1f}% (target: 0.0%)")
     print(f"  Fluency Bias Gap (Strong-Terse): {fluency_gap:.2f} levels (target: <= 0.50)")
-    print(f"  Same-JD Ranking Accuracy    : {rank_ok}/{rank_total} ({100.0 * rank_ok / rank_total:.1f}%)")
+    print(f"  BM25 Off-Script Grounding   : {offscript_msg}")
+    print(f"  Same-JD & Cross-JD Ranking  : {rank_ok}/{rank_total} ({100.0 * rank_ok / rank_total:.1f}%)")
     for line in rank_details:
         print(f"    {line}")
-    print("=" * 102)
+    print("=" * 112)
 
     failing = [r for r in results if not r["passed"]]
     if failing:
-        print("\nFAILURE DIAGNOSTICS (Exact Turns That Fooled Current System):")
+        print("\nFAILURE DIAGNOSTICS (Exact Turns That Failed):")
         for r in failing:
-            print(f"\n[{r['name']}] Verdict={r['verdict']} AvgSkill={r['avg_skill']}")
+            print(f"\n[{r['name']}] Verdict={r['verdict']} AvgSkill={r['avg_skill']} Turns={r['turns']}")
             for tr in r["transcript"]:
                 print(f"  T{tr['turn']} ({tr['area']} | {tr['project']}): {tr['assessment']}")
 
@@ -561,6 +738,7 @@ def main() -> None:
         "cheater_catch_rate": round(100.0 * cheaters_caught / len(adv), 1),
         "terse_false_reject_rate": terse_false_rej,
         "fluency_bias_gap": fluency_gap,
+        "offscript_bm25_ok": offscript_ok,
         "ranking_accuracy": round(100.0 * rank_ok / rank_total, 1),
         "personas": [
             {k: v for k, v in r.items() if k not in {"report", "jd", "transcript"}}
