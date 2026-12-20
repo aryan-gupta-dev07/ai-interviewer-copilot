@@ -13,7 +13,10 @@ from my_copilot.forensics import (
     CommitEvolution,
     DiffHunk,
     FalsePremiseAnchor,
+    OperatorMutant,
     RepoForensics,
+    StyleShiftSignal,
+    TestAssertionAnchor,
     UntestedSymbol,
 )
 
@@ -360,7 +363,8 @@ class ProbeQuestion:
     target_requirement: str | None = None
     asked: bool = False
     # sycophancy_trap | false_premise_trap | git_diff_causal | commit_evolution |
-    # cross_file_flow | untested_blindspot | test_mutation | build_failure | bulk_history | standard
+    # cross_file_flow | untested_blindspot | operator_mutant | test_assertion |
+    # style_shift | test_mutation | build_failure | bulk_history | standard
     probe_kind: str = "standard"
     ground_truth_hint: str = ""
 
@@ -1190,8 +1194,14 @@ def _build_project_statements(
                 }
             )
 
-    # Deep Code Intelligence summary statement (cross-file call graph, evolutions, untested blind spots)
-    if forensics.call_edges or forensics.commit_evolutions or forensics.untested_symbols:
+    # Deep Code Intelligence summary statement (call graph, evolutions, mutants, test assertions, untested blind spots)
+    if (
+        forensics.call_edges
+        or forensics.commit_evolutions
+        or forensics.untested_symbols
+        or forensics.operator_mutants
+        or forensics.test_assertions
+    ):
         deep_parts: list[str] = []
         deep_evs: list[dict[str, Any] | None] = []
         if forensics.call_edges:
@@ -1208,6 +1218,20 @@ def _build_project_statements(
             )
             if not deep_evs:
                 deep_evs.append(vault.cite_commit(repo, ev0.later_sha))
+        if forensics.operator_mutants:
+            m0: OperatorMutant = forensics.operator_mutants[0]
+            deep_parts.append(
+                f"{len(forensics.operator_mutants)} concrete operator mutant(s) (e.g. `{m0.path}:{m0.line_no}` `{m0.original_op}`->`{m0.mutated_op}`)"
+            )
+            if not deep_evs:
+                deep_evs.append(_safe_cite_code(vault, repo, repo_files, m0.path, m0.start_line, m0.end_line))
+        if forensics.test_assertions:
+            ta0: TestAssertionAnchor = forensics.test_assertions[0]
+            deep_parts.append(
+                f"{len(forensics.test_assertions)} concrete test assertion(s) (e.g. `{ta0.test_path}:{ta0.line_no}`)"
+            )
+            if not deep_evs:
+                deep_evs.append(_safe_cite_code(vault, repo, repo_files, ta0.test_path, ta0.start_line, ta0.end_line))
         if forensics.untested_symbols:
             u0: UntestedSymbol = forensics.untested_symbols[0]
             deep_parts.append(
@@ -1222,6 +1246,20 @@ def _build_project_statements(
                 {
                     "text": f"Deep code graph: {'; '.join(deep_parts)}.",
                     "evidence": valid_deep_evs,
+                }
+            )
+
+    if forensics.style_shifts:
+        ss0: StyleShiftSignal = forensics.style_shifts[0]
+        ss_ev = _safe_cite_code(vault, repo, repo_files, ss0.path, ss0.start_line, ss0.end_line)
+        if ss_ev:
+            statements.append(
+                {
+                    "text": (
+                        f"Intra-repo style note: {ss0.detail}. "
+                        f"Probe authorship neutrally rather than assuming non-authorship."
+                    ),
+                    "evidence": [ss_ev],
                 }
             )
 
@@ -1273,7 +1311,7 @@ def _compile_probes_for_project(
     rank_bonus: int,
     verified_claims: list[dict[str, Any]] | None = None,
 ) -> list[ProbeQuestion]:
-    """Generate targeted Level 1-4 anti-AI probes anchored to call graphs, evolutions, diffs, tests, and invariants."""
+    """Generate targeted Level 1-4 anti-AI probes anchored to call graphs, operator mutants, test assertions, evolutions, diffs, style shifts, and invariants."""
     probes: list[ProbeQuestion] = []
     if forensics is None:
         ev = vault.filter_valid([vault.cite_resume(project.raw_claims[0])] if project.raw_claims else [])
@@ -1488,6 +1526,30 @@ def _compile_probes_for_project(
             )
         )
 
+    # Probe B3 (Fair Style-Shift Ownership Check): Neutral probe when one file stands out stylistically
+    if forensics.style_shifts:
+        ss: StyleShiftSignal = forensics.style_shifts[0]
+        ss_ev = _safe_cite_code(vault, repo, repo_files, ss.path, ss.start_line, ss.end_line)
+        if ss_ev:
+            metric_lbl = ss.metric.replace("_", " ")
+            probes.append(
+                ProbeQuestion(
+                    question=_one_line(
+                        f"In {project.name}, `{ss.path}` stands out stylistically from sibling files ({metric_lbl}) - walk me through how you implemented `{ss.path}` and why its structure differs from the rest of the repo."
+                    ),
+                    reason=_one_line(
+                        f"Intra-repo style-shift probe ({ss.path}, {metric_lbl}). Author expects: concrete walkthrough & context | Bluffer: vague summary."
+                    ),
+                    area="ownership",
+                    project=project.name,
+                    level=3,
+                    priority=80 + rank_bonus,
+                    evidence=[ss_ev],
+                    probe_kind="style_shift",
+                    ground_truth_hint=f"Style outlier: {ss.detail}. Probe neutrally; never infer non-authorship from style alone.",
+                )
+            )
+
     # Probe C1 (Deep Code Intelligence): Cross-File Call-Graph Boundary Trace
     if forensics.call_edges:
         edge: CallEdge = forensics.call_edges[0]
@@ -1563,33 +1625,105 @@ def _compile_probes_for_project(
             )
         )
 
-    # Probe D1 (Anti-AI Test-Mutation Counterfactual Probe): Link core logic to test suite
-    matching_test = _pick_matching_test_file(forensics, key_sym.path if key_sym else anchor_file, vault)
-    if matching_test and (key_sym or anchor_file):
-        test_ev = _safe_cite_code(vault, repo, repo_files, matching_test, 1, 25)
-        if key_sym:
-            target_desc = f"`{key_sym.name}` in `{key_sym.path}` (lines {key_sym.start_line}-{key_sym.end_line})"
-            code_ev = _safe_cite_code(vault, repo, repo_files, key_sym.path, key_sym.start_line, key_sym.end_line)
-        else:
-            target_desc = f"`{anchor_file}`"
-            code_ev = anchor_ev
-        probes.append(
-            ProbeQuestion(
-                question=_one_line(
-                    f"In {project.name}, if we removed or bypassed the main guard/branch in {target_desc}, which scenario in `{matching_test}` would fail first and what exact symptom would you observe?"
-                ),
-                reason=_one_line(
-                    f"Test-mutation probe ({anchor_file or repo} -> {matching_test}). Author expects: exact failing case & runtime symptom | Bluffer: vague 'tests would fail'."
-                ),
-                area="design_reasoning",
-                project=project.name,
-                level=4,
-                priority=85 + rank_bonus,
-                evidence=vault.filter_valid([code_ev, test_ev]),
-                probe_kind="test_mutation",
-                ground_truth_hint=f"Mutation of {target_desc} observed via test file {matching_test}",
+    # Probe C3 (Concrete Unit-Test Assertion Trace): Ask why a real test check exists
+    if forensics.test_assertions:
+        ta: TestAssertionAnchor = forensics.test_assertions[0]
+        ta_ev = _safe_cite_code(vault, repo, repo_files, ta.test_path, ta.start_line, ta.end_line)
+        target_ev = None
+        if ta.target_path:
+            t_sym = next((s for s in forensics.symbols if s.path == ta.target_path and s.name == ta.target_symbol), None)
+            if t_sym:
+                target_ev = _safe_cite_code(vault, repo, repo_files, t_sym.path, t_sym.start_line, t_sym.end_line)
+            else:
+                target_ev = _safe_cite_code(vault, repo, repo_files, ta.target_path, 1, 25)
+        ta_evs = vault.filter_valid([ta_ev, target_ev])
+        if ta_evs:
+            assert_snip = _shorten(ta.assertion_line, 80)
+            if ta.target_symbol and ta.target_path:
+                q_ta = (
+                    f"In {project.name}, test `{ta.test_name}` in `{ta.test_path}` (line {ta.line_no}) checks "
+                    f"`{assert_snip}` against `{ta.target_symbol}` in `{ta.target_path}` - what exact bug or edge case was that assertion written to catch?"
+                )
+            else:
+                q_ta = (
+                    f"In {project.name}, test `{ta.test_name}` in `{ta.test_path}` (line {ta.line_no}) checks "
+                    f"`{assert_snip}` - what exact bug or edge case was that assertion written to catch?"
+                )
+            probes.append(
+                ProbeQuestion(
+                    question=_one_line(q_ta),
+                    reason=_one_line(
+                        f"Unit-test assertion probe ({ta.test_path}:{ta.line_no}). Author expects: exact input & failure case covered by assertion | Bluffer: generic 'checks correctness'."
+                    ),
+                    area="understanding",
+                    project=project.name,
+                    level=3,
+                    priority=85 + rank_bonus,
+                    evidence=ta_evs,
+                    probe_kind="test_assertion",
+                    ground_truth_hint=(
+                        f"Test `{ta.test_name}` ({ta.test_path}:{ta.line_no}) asserts `{assert_snip}`"
+                        + (f" targeting `{ta.target_symbol}` in `{ta.target_path}`" if ta.target_symbol and ta.target_path else "")
+                    ),
+                )
             )
-        )
+
+    # Probe D1 (Concrete AST / Operator Mutant Counterfactual — falls back to test_mutation if no mutant)
+    if forensics.operator_mutants:
+        mut: OperatorMutant = forensics.operator_mutants[0]
+        mut_ev = _safe_cite_code(vault, repo, repo_files, mut.path, mut.start_line, mut.end_line)
+        matching_test = _pick_matching_test_file(forensics, mut.path, vault)
+        test_ev = _safe_cite_code(vault, repo, repo_files, matching_test, 1, 20) if matching_test else None
+        mut_evs = vault.filter_valid([mut_ev, test_ev])
+        if mut_evs:
+            test_suffix = f" and which case in `{matching_test}` would fail first?" if matching_test else " and what exact wrong output or crash would happen?"
+            probes.append(
+                ProbeQuestion(
+                    question=_one_line(
+                        f"In {project.name}, look at `{_shorten(mut.original_line, 75)}` inside `{mut.symbol}` (`{mut.path}`, line {mut.line_no}) - "
+                        f"if we changed `{mut.original_op}` to `{mut.mutated_op}`, which concrete input or boundary case would break first{test_suffix}"
+                    ),
+                    reason=_one_line(
+                        f"Concrete operator-mutant probe ({mut.path}:{mut.line_no}, {mut.original_op}->{mut.mutated_op}). Author expects: exact boundary input & failure symptom | Bluffer: vague 'tests would fail'."
+                    ),
+                    area="design_reasoning",
+                    project=project.name,
+                    level=4,
+                    priority=86 + rank_bonus,
+                    evidence=mut_evs,
+                    probe_kind="operator_mutant",
+                    ground_truth_hint=(
+                        f"Line {mut.line_no} of {mut.path} ({mut.symbol}): `{mut.original_line}` mutated to `{mut.mutated_line}` ({mut.mutation_kind})."
+                    ),
+                )
+            )
+    else:
+        matching_test = _pick_matching_test_file(forensics, key_sym.path if key_sym else anchor_file, vault)
+        if matching_test and (key_sym or anchor_file):
+            test_ev = _safe_cite_code(vault, repo, repo_files, matching_test, 1, 25)
+            if key_sym:
+                target_desc = f"`{key_sym.name}` in `{key_sym.path}` (lines {key_sym.start_line}-{key_sym.end_line})"
+                code_ev = _safe_cite_code(vault, repo, repo_files, key_sym.path, key_sym.start_line, key_sym.end_line)
+            else:
+                target_desc = f"`{anchor_file}`"
+                code_ev = anchor_ev
+            probes.append(
+                ProbeQuestion(
+                    question=_one_line(
+                        f"In {project.name}, if we removed or bypassed the main guard/branch in {target_desc}, which scenario in `{matching_test}` would fail first and what exact symptom would you observe?"
+                    ),
+                    reason=_one_line(
+                        f"Test-mutation probe ({anchor_file or repo} -> {matching_test}). Author expects: exact failing case & runtime symptom | Bluffer: vague 'tests would fail'."
+                    ),
+                    area="design_reasoning",
+                    project=project.name,
+                    level=4,
+                    priority=85 + rank_bonus,
+                    evidence=vault.filter_valid([code_ev, test_ev]),
+                    probe_kind="test_mutation",
+                    ground_truth_hint=f"Mutation of {target_desc} observed via test file {matching_test}",
+                )
+            )
 
     # Probe D2 (Level 3 Design Reasoning / Anti-AI Magic Constant or Trade-off)
     if forensics.magic_constants:
@@ -1844,8 +1978,8 @@ def build_brief_and_plan(
 
     plan = [
         {"area": "ownership", "focus": ownership_focus},
-        {"area": "understanding", "focus": f"Trace cross-file call flows and core execution paths in {top_p} and secondary projects."},
-        {"area": "design_reasoning", "focus": "Probe concrete trade-offs, test mutations, untested blind spots, and 100x scaling failure modes."},
+        {"area": "understanding", "focus": f"Trace cross-file call flows, unit-test assertions, and core execution paths in {top_p} and secondary projects."},
+        {"area": "design_reasoning", "focus": "Probe concrete operator mutations, trade-offs, untested blind spots, and 100x scaling failure modes."},
         {"area": "job_fit", "focus": f"Assess candidate depth across all {len(jd_reqs)} concrete job description requirements."},
     ]
 
@@ -1853,7 +1987,7 @@ def build_brief_and_plan(
     summary = (
         f"Analyzed {len(projects)} resume project(s) against {len(jd_reqs)} JD requirement(s), "
         f"ranked by JD relevance (top project: {top_p}).{failed_note} "
-        f"Pre-compiled {len(all_probes)} evidence-grounded anti-AI probes covering call graphs, commit evolution, untested blind spots, and job fit."
+        f"Pre-compiled {len(all_probes)} evidence-grounded anti-AI probes covering call graphs, operator mutants, test assertions, commit evolution, and job fit."
     )
 
     brief = {

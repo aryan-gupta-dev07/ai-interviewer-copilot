@@ -1,4 +1,4 @@
-"""Deterministic, language-agnostic Git, AST/code, call-graph, evolution, BM25 retrieval, and build forensics engine."""
+"""Deterministic, language-agnostic Git, AST/code, call-graph, operator-mutant, test-assertion, style-shift, evolution, BM25 retrieval, and build forensics engine."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import ast
 import json
 import math
 import re
+import statistics
 import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
@@ -167,6 +168,60 @@ _NETWORK_HTTP_TOKEN_RE = re.compile(
     r"requests|aiohttp|httpx|grpc|websocket|net/http|actix_web|axum|listen\(|bind\(|accept\()\b",
     re.IGNORECASE,
 )
+
+# Operator-mutant patterns for non-Python control flow (avoids C++/Java generics via whitespace on < / >)
+_MUTANT_COND_LINE_RE = re.compile(
+    r"^\s*(?:else\s+)?(?:if|while)\s*\(([^;{}]{3,140})\)|^\s*(?:else\s+)?(?:if|while)\s+([^{;]{3,140})\{"
+)
+_MUTANT_OP_PAIRS: list[tuple[str, str, str, re.Pattern[str]]] = [
+    (">=", ">", "boundary_off_by_one", re.compile(r"(?<![=!<>])>=(?!=)")),
+    ("<=", "<", "boundary_off_by_one", re.compile(r"(?<![=!<>])<=(?!=)")),
+    (">", ">=", "boundary_off_by_one", re.compile(r"(?<=\s)>(?=\s)")),
+    ("<", "<=", "boundary_off_by_one", re.compile(r"(?<=\s)<(?=\s)")),
+    ("===", "!==", "equality_flip", re.compile(r"(?<![=!])===(?!=)")),
+    ("!==", "===", "equality_flip", re.compile(r"(?<![=!])!==(?!=)")),
+    ("==", "!=", "equality_flip", re.compile(r"(?<![=!<>])==(?!=)")),
+    ("!=", "==", "equality_flip", re.compile(r"(?<![=!<>])!=(?!=)")),
+]
+
+_PY_AST_OP_MUTATIONS: dict[type[ast.cmpop], tuple[str, str, str]] = {
+    ast.GtE: (">=", ">", "boundary_off_by_one"),
+    ast.LtE: ("<=", "<", "boundary_off_by_one"),
+    ast.Gt: (">", ">=", "boundary_off_by_one"),
+    ast.Lt: ("<", "<=", "boundary_off_by_one"),
+    ast.Eq: ("==", "!=", "equality_flip"),
+    ast.NotEq: ("!=", "==", "equality_flip"),
+}
+
+# Multi-language test assertion patterns
+_TEST_ASSERT_RE = re.compile(
+    r"^\s*(?:self\.assert(?:Equal|NotEqual|True|False|In|NotIn|Raises|Greater|Less|AlmostEqual)\s*\(|"
+    r"assert\s+.+|"
+    r"assert(?:Equals|NotEquals|True|False|Throws|Null|NotNull)\s*\(|"
+    r"assert\.(?:strictEqual|deepStrictEqual|equal|notEqual|ok|throws|rejects)\s*\(|"
+    r"expect\s*\(.+\)\.to[A-Za-z]+\s*\(|"
+    r"(?:ASSERT|EXPECT)_(?:EQ|NE|TRUE|FALSE|LT|GT|LE|GE|THROW)\s*\(|"
+    r"(?:CHECK|REQUIRE)\s*\(|"
+    r"assert(?:_eq|_ne)?!\s*\(|"
+    r"check(?:Equals|True|False)?\s*\()"
+)
+
+_TEST_CASE_HEADER_RE = re.compile(
+    r"""^\s*(?:async\s+)?(?:def\s+(test_[A-Za-z0-9_]+)|"""
+    r"""(?:public|private|protected)?\s*(?:static\s+)?void\s+(test[A-Za-z0-9_]*)\s*\(|"""
+    r"""(?:test|it)\s*\(\s*['"]([^'"]{3,60})['"]|"""
+    r"""(?:TEST|TEST_F)\s*\(\s*[A-Za-z0-9_]+\s*,\s*([A-Za-z0-9_]+)|"""
+    r"""func\s+(Test[A-Za-z0-9_]+)\s*\(|"""
+    r"""fn\s+(test_[A-Za-z0-9_]+)\s*\()"""
+)
+
+_EDGE_ASSERT_HINT_RE = re.compile(
+    r"\b(0|-1|400|404|405|409|empty|null|none|corrupt|invalid|error|overflow|duplicate|refund|tombstone|negative|edge|boundary|tie|same)\b",
+    re.IGNORECASE,
+)
+
+_SNAKE_IDENT_RE = re.compile(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b")
+_CAMEL_IDENT_RE = re.compile(r"\b[a-z][a-z0-9]*[A-Z][a-zA-Z0-9]+\b")
 
 _BM25_STOPWORDS = frozenset(
     {
@@ -419,6 +474,49 @@ class FalsePremiseAnchor:
 
 
 @dataclass
+class OperatorMutant:
+    """Concrete AST/conditional operator mutation ('atoms of confusion' counterfactual probe)."""
+
+    path: str
+    symbol: str
+    line_no: int
+    start_line: int
+    end_line: int
+    original_line: str
+    original_op: str
+    mutated_op: str
+    mutated_line: str
+    mutation_kind: str  # boundary_off_by_one | equality_flip
+
+
+@dataclass
+class TestAssertionAnchor:
+    """Concrete assertion extracted from repository unit tests linked to its target source symbol."""
+
+    test_path: str
+    test_name: str
+    line_no: int
+    start_line: int
+    end_line: int
+    assertion_line: str
+    target_symbol: str | None
+    target_path: str | None
+
+
+@dataclass
+class StyleShiftSignal:
+    """Interpretable intra-repo stylistic outlier (triggers neutral ownership probe, never auto-verdict)."""
+
+    path: str
+    metric: str  # comment_density_spike | naming_convention_shift
+    file_value: float
+    repo_median: float
+    detail: str
+    start_line: int
+    end_line: int
+
+
+@dataclass
 class RepoForensics:
     repo_name: str
     repo_url: str
@@ -457,6 +555,9 @@ class RepoForensics:
     false_premise_anchors: list[FalsePremiseAnchor] = field(default_factory=list)
     bm25_index: CodeBM25Index | None = None
     skipped_junk_files: int = 0
+    operator_mutants: list[OperatorMutant] = field(default_factory=list)
+    test_assertions: list[TestAssertionAnchor] = field(default_factory=list)
+    style_shifts: list[StyleShiftSignal] = field(default_factory=list)
 
 
 def _is_junk_path(rel_path: str) -> bool:
@@ -731,7 +832,6 @@ def _extract_ipynb_signals(
                 if node.name in seen_syms:
                     continue
                 seen_syms.add(node.name)
-                # Locate the JSON line containing the def/class signature so EvidenceVault citations verify
                 anchor = f"def {node.name}" if not isinstance(node, ast.ClassDef) else f"class {node.name}"
                 hit_line = next((i for i, ln in enumerate(lines, start=1) if anchor in ln), 1)
                 end_line = min(total_raw_lines, hit_line + 18)
@@ -875,6 +975,333 @@ def _extract_cross_file_call_graph(
         )
     )
     return edges[:max_edges]
+
+
+def _extract_operator_mutants(
+    source_files: list[str],
+    file_map: dict[str, list[str]],
+    symbols: list[SymbolInfo],
+    max_items: int = 10,
+) -> list[OperatorMutant]:
+    """Extract concrete boundary/equality conditional mutations across Python AST and C++/Java/JS/Go/Rust."""
+    symbols_by_path: dict[str, list[SymbolInfo]] = {}
+    for sym in symbols:
+        symbols_by_path.setdefault(sym.path, []).append(sym)
+
+    candidates: list[OperatorMutant] = []
+    seen_line_keys: set[tuple[str, int]] = set()
+
+    for rel_path in sorted(source_files):
+        ext = Path(rel_path).suffix.lower()
+        name_low = Path(rel_path).name.lower()
+        if ext in {".h", ".hpp", ".ipynb", ".sql", ".sh"} or name_low in {"__init__.py", "setup.py", "demo.py"}:
+            continue
+        lines = file_map.get(rel_path, [])
+        if not lines or _is_minified_or_huge(lines):
+            continue
+        total_lines = len(lines)
+
+        if ext == ".py":
+            try:
+                tree = ast.parse("\n".join(lines))
+            except SyntaxError:
+                tree = None
+
+            if tree is not None:
+                for node in ast.walk(tree):
+                    if not isinstance(node, (ast.If, ast.While)):
+                        continue
+                    cmp_node = node.test if isinstance(node.test, ast.Compare) else None
+                    if cmp_node is None and isinstance(node.test, ast.BoolOp):
+                        cmp_node = next((v for v in node.test.values if isinstance(v, ast.Compare)), None)
+                    if cmp_node is None or len(cmp_node.ops) != 1:
+                        continue
+                    op_type = type(cmp_node.ops[0])
+                    if op_type not in _PY_AST_OP_MUTATIONS:
+                        continue
+                    line_no = int(getattr(cmp_node, "lineno", 0))
+                    if line_no < 1 or line_no > total_lines or (rel_path, line_no) in seen_line_keys:
+                        continue
+                    raw_line = lines[line_no - 1].strip()
+                    if "__name__" in raw_line or len(raw_line) > 120 or len(raw_line) < 8:
+                        continue
+                    orig_op, mut_op, mut_kind = _PY_AST_OP_MUTATIONS[op_type]
+                    op_pat = next((p for o, _, _, p in _MUTANT_OP_PAIRS if o == orig_op), None)
+                    if op_pat is None or not op_pat.search(raw_line):
+                        continue
+                    mutated_line = op_pat.sub(mut_op, raw_line, count=1)
+                    if mutated_line == raw_line:
+                        continue
+                    enclosing = _resolve_symbol_for_line(rel_path, line_no, symbols_by_path, "")
+                    if not enclosing or enclosing.startswith("__"):
+                        continue
+                    seen_line_keys.add((rel_path, line_no))
+                    candidates.append(
+                        OperatorMutant(
+                            path=rel_path,
+                            symbol=enclosing,
+                            line_no=line_no,
+                            start_line=max(1, line_no - 3),
+                            end_line=min(total_lines, line_no + 5),
+                            original_line=raw_line[:110],
+                            original_op=orig_op,
+                            mutated_op=mut_op,
+                            mutated_line=mutated_line[:110],
+                            mutation_kind=mut_kind,
+                        )
+                    )
+                continue
+
+        # C/C++, Java, JS/TS, Go, Rust conditional extractor
+        stripped_lines = _strip_comments_keep_lines("\n".join(lines), is_python=False).splitlines()
+        for idx, clean_ln in enumerate(stripped_lines, start=1):
+            if idx > total_lines or (rel_path, idx) in seen_line_keys:
+                continue
+            cm = _MUTANT_COND_LINE_RE.match(clean_ln)
+            if not cm:
+                continue
+            raw_line = lines[idx - 1].strip()
+            if len(raw_line) > 120 or len(raw_line) < 8:
+                continue
+            # Avoid noisy null-only / type-only checks when better domain boundaries exist
+            if re.search(r"\b(argc|argv|sizeof)\b", raw_line):
+                continue
+            enclosing = _resolve_symbol_for_line(rel_path, idx, symbols_by_path, "")
+            if not enclosing or enclosing in {"<module>", "main"}:
+                continue
+            for orig_op, mut_op, mut_kind, op_pat in _MUTANT_OP_PAIRS:
+                if op_pat.search(clean_ln) and op_pat.search(raw_line):
+                    mutated_line = op_pat.sub(mut_op, raw_line, count=1)
+                    if mutated_line != raw_line:
+                        seen_line_keys.add((rel_path, idx))
+                        candidates.append(
+                            OperatorMutant(
+                                path=rel_path,
+                                symbol=enclosing,
+                                line_no=idx,
+                                start_line=max(1, idx - 3),
+                                end_line=min(total_lines, idx + 5),
+                                original_line=raw_line[:110],
+                                original_op=orig_op,
+                                mutated_op=mut_op,
+                                mutated_line=mutated_line[:110],
+                                mutation_kind=mut_kind,
+                            )
+                        )
+                    break
+
+    # Prioritize boundary off-by-one mutations (>=, <=, >, <) inside core non-generic functions
+    candidates.sort(
+        key=lambda m: (
+            0 if m.mutation_kind == "boundary_off_by_one" else 1,
+            0 if m.symbol.lower() not in _GENERIC_CALL_NAMES else 1,
+            0 if not m.symbol.startswith("_") else 1,
+            m.path,
+            m.line_no,
+        )
+    )
+
+    # Cap to 2 mutants per file for strong codebase coverage
+    selected: list[OperatorMutant] = []
+    per_file: Counter[str] = Counter()
+    for m in candidates:
+        if per_file[m.path] >= 2:
+            continue
+        per_file[m.path] += 1
+        selected.append(m)
+        if len(selected) >= max_items:
+            break
+    return selected
+
+
+def _extract_test_assertions(
+    source_files: list[str],
+    test_files: list[str],
+    file_map: dict[str, list[str]],
+    symbols: list[SymbolInfo],
+    max_items: int = 10,
+) -> list[TestAssertionAnchor]:
+    """Extract concrete assertions from unit test files and link each to its tested source symbol."""
+    if not test_files:
+        return []
+
+    src_set = set(source_files)
+    src_sym_by_name: dict[str, SymbolInfo] = {}
+    for sym in symbols:
+        if sym.path not in src_set or Path(sym.path).suffix.lower() in {".h", ".hpp"}:
+            continue
+        if len(sym.name) >= 3 and not sym.name.startswith("_") and sym.name.lower() not in _GENERIC_CALL_NAMES:
+            src_sym_by_name.setdefault(sym.name, sym)
+
+    candidates: list[tuple[int, int, TestAssertionAnchor]] = []
+
+    for tf in sorted(test_files):
+        lines = file_map.get(tf, [])
+        if not lines or _is_minified_or_huge(lines):
+            continue
+        total = len(lines)
+        current_case = Path(tf).stem
+
+        for idx, raw_ln in enumerate(lines, start=1):
+            hm = _TEST_CASE_HEADER_RE.match(raw_ln)
+            if hm:
+                case_name = next((g for g in hm.groups() if g), None)
+                if case_name:
+                    current_case = case_name.strip()
+                continue
+
+            if not _TEST_ASSERT_RE.match(raw_ln):
+                continue
+
+            clean_assert = raw_ln.strip()
+            if len(clean_assert) < 12 or len(clean_assert) > 130:
+                continue
+
+            # Look back up to 10 lines to find which real source symbol is exercised by this assertion
+            win_start = max(1, idx - 10)
+            window_text = "\n".join(lines[win_start - 1 : idx])
+            target_sym: SymbolInfo | None = None
+            for cm in _CALL_NAME_RE.finditer(window_text):
+                cname = cm.group(1)
+                if cname in src_sym_by_name:
+                    target_sym = src_sym_by_name[cname]
+                    break
+
+            has_edge_hint = 1 if _EDGE_ASSERT_HINT_RE.search(f"{current_case} {clean_assert}") else 0
+            has_target = 1 if target_sym is not None else 0
+
+            anchor = TestAssertionAnchor(
+                test_path=tf,
+                test_name=current_case,
+                line_no=idx,
+                start_line=max(1, idx - 4),
+                end_line=min(total, idx + 2),
+                assertion_line=clean_assert[:115],
+                target_symbol=target_sym.name if target_sym else None,
+                target_path=target_sym.path if target_sym else None,
+            )
+            candidates.append((has_target, has_edge_hint, anchor))
+
+    candidates.sort(
+        key=lambda item: (
+            -item[0],
+            -item[1],
+            item[2].test_path,
+            item[2].line_no,
+        )
+    )
+
+    selected: list[TestAssertionAnchor] = []
+    per_file: Counter[str] = Counter()
+    seen_cases: set[tuple[str, str]] = set()
+    for _ht, _he, anchor in candidates:
+        if per_file[anchor.test_path] >= 2:
+            continue
+        case_key = (anchor.test_path, anchor.test_name)
+        if case_key in seen_cases:
+            continue
+        per_file[anchor.test_path] += 1
+        seen_cases.add(case_key)
+        selected.append(anchor)
+        if len(selected) >= max_items:
+            break
+    return selected
+
+
+def _extract_style_shifts(
+    primary_lang: str,
+    source_files: list[str],
+    file_map: dict[str, list[str]],
+    max_items: int = 3,
+) -> list[StyleShiftSignal]:
+    """Detect interpretable intra-repo stylistic outliers across same-language source files (fair probe signal only)."""
+    eligible: list[tuple[str, list[str]]] = []
+    for rel_path in sorted(source_files):
+        ext = Path(rel_path).suffix.lower()
+        name_low = Path(rel_path).name.lower()
+        if ext in {".h", ".hpp", ".ipynb", ".sql", ".sh"} or name_low in {"__init__.py", "setup.py", "demo.py"}:
+            continue
+        if _LANG_BY_EXT.get(ext) != primary_lang:
+            continue
+        lines = file_map.get(rel_path, [])
+        if len(lines) < 25 or _is_minified_or_huge(lines):
+            continue
+        eligible.append((rel_path, lines))
+
+    if len(eligible) < 3:
+        return []
+
+    comment_densities: list[tuple[str, float, int]] = []
+    camel_ratios: list[tuple[str, float, int]] = []
+
+    for rel_path, lines in eligible:
+        is_py = rel_path.lower().endswith(".py")
+        non_blank = 0
+        comment_lines = 0
+        for ln in lines:
+            s = ln.strip()
+            if not s:
+                continue
+            non_blank += 1
+            if is_py and s.startswith("#"):
+                comment_lines += 1
+            elif not is_py and (s.startswith("//") or s.startswith("/*") or s.startswith("*")):
+                comment_lines += 1
+        if non_blank >= 20:
+            comment_densities.append((rel_path, round(comment_lines / non_blank, 3), len(lines)))
+
+        stripped = _strip_comments_keep_lines("\n".join(lines), is_python=is_py)
+        snake_n = len(_SNAKE_IDENT_RE.findall(stripped))
+        camel_n = len(_CAMEL_IDENT_RE.findall(stripped))
+        total_styled = snake_n + camel_n
+        if total_styled >= 12:
+            camel_ratios.append((rel_path, round(camel_n / total_styled, 3), len(lines)))
+
+    signals: list[StyleShiftSignal] = []
+
+    if len(comment_densities) >= 3:
+        med_cd = round(statistics.median(v for _, v, _ in comment_densities), 3)
+        for rel_path, val, n_lines in comment_densities:
+            if val >= 0.30 and val >= max(0.22, med_cd * 3.0):
+                signals.append(
+                    StyleShiftSignal(
+                        path=rel_path,
+                        metric="comment_density_spike",
+                        file_value=val,
+                        repo_median=med_cd,
+                        detail=(
+                            f"`{rel_path}` has {int(val * 100)}% comment-line density vs repo median "
+                            f"{int(med_cd * 100)}% across sibling {primary_lang} files"
+                        ),
+                        start_line=1,
+                        end_line=min(n_lines, 30),
+                    )
+                )
+
+    if len(camel_ratios) >= 3:
+        med_cr = round(statistics.median(v for _, v, _ in camel_ratios), 3)
+        if med_cr <= 0.15 or med_cr >= 0.85:
+            for rel_path, val, n_lines in camel_ratios:
+                if abs(val - med_cr) >= 0.55:
+                    dom_repo = "snake_case" if med_cr <= 0.15 else "camelCase"
+                    dom_file = "camelCase" if val > 0.5 else "snake_case"
+                    signals.append(
+                        StyleShiftSignal(
+                            path=rel_path,
+                            metric="naming_convention_shift",
+                            file_value=val,
+                            repo_median=med_cr,
+                            detail=(
+                                f"`{rel_path}` predominantly uses {dom_file} ({int(val * 100)}% camelCase) "
+                                f"whereas sibling {primary_lang} files use {dom_repo} (median {int(med_cr * 100)}%)"
+                            ),
+                            start_line=1,
+                            end_line=min(n_lines, 30),
+                        )
+                    )
+
+    signals.sort(key=lambda s: (-abs(s.file_value - s.repo_median), s.path, s.metric))
+    return signals[:max_items]
 
 
 def _extract_commit_evolutions(
@@ -1394,7 +1821,6 @@ def _extract_code_signals(
         else:
             source_files.append(rel_path)
 
-        # Use exact Python AST when parsing .py files; regex fallback for SyntaxError or other languages
         if ext == ".py":
             ast_res = _extract_python_ast_signals(rel_path, lines)
             if ast_res is not None:
@@ -1481,7 +1907,7 @@ def analyze_repository(
     build_info: dict[str, Any],
     vault: EvidenceVault,
 ) -> RepoForensics:
-    """Run full deterministic forensics + BM25 indexing on a single repository."""
+    """Run full deterministic forensics + BM25 indexing + operator-mutant/assertion/style extraction."""
     repo_name = repo_info["name"]
     repo_path = repo_info["path"]
     repo_url = repo_info.get("url", "")
@@ -1532,6 +1958,9 @@ def analyze_repository(
     false_premise_anchors = _extract_false_premise_anchors(
         primary_lang, source_files, imports, file_map, symbols
     )
+    operator_mutants = _extract_operator_mutants(source_files, file_map, symbols)
+    test_assertions = _extract_test_assertions(source_files, test_files, file_map, symbols)
+    style_shifts = _extract_style_shifts(primary_lang, source_files, file_map)
 
     # Pre-compile deterministic BM25 index over clean source & test files for compact LLM/off-script retrieval
     bm25_index = CodeBM25Index.build(source_files + test_files, file_map)
@@ -1588,6 +2017,18 @@ def analyze_repository(
         },
     ]
 
+    if style_shifts:
+        top_ss = style_shifts[0]
+        heuristics.append(
+            {
+                "name": f"Intra-repo stylistic outlier in {repo_name} ({top_ss.metric})",
+                "raw_value": f"{top_ss.path}: {top_ss.file_value} vs median {top_ss.repo_median}",
+                "threshold": "comment_density >= 0.30 & 3x median, or naming_convention shift >= 0.55",
+                "verdict": "Stylistic outlier detected relative to sibling files; triggers a neutral ownership/collaboration probe, never an automatic verdict.",
+                "source": "Explainable intra-repo stylometric profile comparing comment density and identifier naming across same-language files.",
+            }
+        )
+
     if all_hits:
         heuristics.append(
             {
@@ -1637,4 +2078,7 @@ def analyze_repository(
         false_premise_anchors=false_premise_anchors,
         bm25_index=bm25_index,
         skipped_junk_files=skipped_junk,
+        operator_mutants=operator_mutants,
+        test_assertions=test_assertions,
+        style_shifts=style_shifts,
     )
