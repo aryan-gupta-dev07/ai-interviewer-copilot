@@ -1,7 +1,8 @@
-"""Main MyCopilot class implementing all 7 harness protocol methods with BM25 off-script grounding, Socratic drills, and evidence-driven early stopping."""
+"""Main MyCopilot class implementing all 7 harness protocol methods with confidence-driven probe selection, BM25 off-script grounding, Socratic drills, and early stopping."""
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -22,9 +23,38 @@ _PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# How strongly each probe type separates a real author from a bluffer
+_PROBE_SIGNAL_WEIGHT: dict[str, float] = {
+    "sycophancy_trap": 1.25,
+    "false_premise_trap": 1.25,
+    "build_failure": 1.25,
+    "git_diff_causal": 1.25,
+    "operator_mutant": 1.25,
+    "test_assertion": 1.20,
+    "cross_file_flow": 1.20,
+    "commit_evolution": 1.15,
+    "untested_blindspot": 1.10,
+    "test_mutation": 1.10,
+    "socratic_drill": 1.10,
+    "bulk_history": 1.05,
+    "style_shift": 1.05,
+    "standard": 1.00,
+}
+
 
 def _one_line(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip())
+
+
+def _sigmoid(x: float) -> float:
+    clamped = max(-8.0, min(8.0, x))
+    return round(1.0 / (1.0 + math.exp(-clamped)), 4)
+
+
+def _uncertainty(prob: float) -> float:
+    """Binary entropy in [0.0, 1.0]: 1.0 at 50/50 doubt, near 0.0 once verdict is clear."""
+    p = max(1e-4, min(1.0 - 1e-4, prob))
+    return round(-(p * math.log2(p) + (1.0 - p) * math.log2(1.0 - p)), 4)
 
 
 class MyCopilot:
@@ -52,6 +82,11 @@ class MyCopilot:
         self.socratic_drills_added: int = 0
         self.last_turn_level: int | None = None
         self.last_turn_status: str = ""
+        self.last_probe_kind: str = ""
+
+        # Deterministic per-project and overall author belief (log-odds; 0.0 -> 50% neutral prior)
+        self.project_log_odds: dict[str, float] = {}
+        self.overall_log_odds: float = 0.0
 
     # 1. START
     def start(
@@ -75,6 +110,9 @@ class MyCopilot:
         self.socratic_drills_added = 0
         self.last_turn_level = None
         self.last_turn_status = ""
+        self.last_probe_kind = ""
+        self.project_log_odds = {}
+        self.overall_log_odds = 0.0
 
         # Lazy-load local GGUF model once here (never inside __init__ or rank)
         self.llm.ensure_loaded()
@@ -99,6 +137,9 @@ class MyCopilot:
             self.vault,
         )
 
+        for proj in self.projects:
+            self.project_log_odds[proj.name] = 0.0
+
         self.judge = InterviewJudge(
             vault=self.vault,
             projects=self.projects,
@@ -109,14 +150,56 @@ class MyCopilot:
         )
         return brief
 
+    def _update_confidence(self, rec: Any, had_new_integrity_flag: bool) -> None:
+        """Update per-project and overall author confidence deterministically after each recorded turn."""
+        weight = _PROBE_SIGNAL_WEIGHT.get(rec.probe_kind, 1.0)
+        delta = 0.0
+
+        if rec.status == "verified":
+            lvl = int(rec.score_level or 2)
+            base_by_lvl = {4: 1.35, 3: 1.05, 2: 0.65, 1: 0.25}
+            delta = base_by_lvl.get(lvl, 0.65) * weight
+        elif rec.status == "contradicted":
+            base_pen = -1.85 if had_new_integrity_flag else -1.45
+            delta = base_pen * weight
+        else:
+            # Honest admission on missing-feature trap stays neutral; vague/off-topic nudges down mildly
+            if rec.probe_kind == "sycophancy_trap" and rec.score_level is not None:
+                delta = 0.0
+            elif rec.score_level is None:
+                delta = -0.35
+            else:
+                delta = -0.10
+
+        cur_proj = self.project_log_odds.get(rec.project, 0.0)
+        self.project_log_odds[rec.project] = round(max(-6.0, min(6.0, cur_proj + delta)), 4)
+        self.overall_log_odds = round(max(-6.0, min(6.0, self.overall_log_odds + delta)), 4)
+
+    def get_confidence_summary(self) -> dict[str, Any]:
+        """Return current author probability and uncertainty across overall interview and each project."""
+        overall_p = _sigmoid(self.overall_log_odds)
+        by_proj = {
+            name: {
+                "p_author": _sigmoid(lo),
+                "uncertainty": _uncertainty(_sigmoid(lo)),
+            }
+            for name, lo in self.project_log_odds.items()
+        }
+        return {
+            "overall_p_author": overall_p,
+            "overall_uncertainty": _uncertainty(overall_p),
+            "projects": by_proj,
+        }
+
     def _should_stop_early(self, has_urgent_fu: bool) -> tuple[bool, str]:
-        """Evidence-driven early stopping for ai_only mode (saves turns on clear verdicts, extends on ambiguity)."""
+        """Confidence- and coverage-driven early stopping for ai_only mode."""
         if self.mode != "ai_only" or has_urgent_fu or self.judge is None:
             return False, ""
 
         turns = self.judge.turns
         verified_turns = sum(1 for t in turns if t.status == "verified")
         contradicted_turns = sum(1 for t in turns if t.status == "contradicted")
+        overall_p = _sigmoid(self.overall_log_odds)
 
         # Count per-project contradictions to know when Not Author is already decisively locked
         contra_by_proj: dict[str, int] = {}
@@ -133,16 +216,17 @@ class MyCopilot:
         )
         integrity_flags = self.judge.sycophancy_bluff_count + self.judge.cross_turn_contradictions
 
-        # Case 1: Decisive Not Author (caught fabricating / contradicting repeatedly with zero verified depth)
+        # Case 1: Decisive Not Author (repeated contradictions, zero verified depth, very low author confidence)
         if (
             self.turn >= 4
             and len(self.asked_areas) >= 2
             and verified_turns == 0
             and decisive_not_author_proj
             and integrity_flags >= 2
+            and overall_p <= 0.15
         ):
             return True, (
-                "Decisive non-authorship evidence gathered across repeated contradictions with zero verified depth."
+                f"Decisive non-authorship evidence gathered across repeated contradictions with zero verified depth (author confidence {overall_p:.0%})."
             )
 
         all_areas_covered = {"ownership", "understanding", "design_reasoning", "job_fit"}.issubset(self.asked_areas)
@@ -151,25 +235,38 @@ class MyCopilot:
         if not (all_areas_covered and all_projects_covered):
             return False, ""
 
+        min_proj_p = min(
+            (_sigmoid(self.project_log_odds.get(p.name, 0.0)) for p in self.projects),
+            default=overall_p,
+        )
+
         # Case 2: Decisive Author across all core skill areas and projects
-        if self.turn >= 6 and verified_turns >= 4 and contradicted_turns == 0:
-            return True, "Sufficient verified evidence gathered across all core skill areas and projects."
+        if (
+            self.turn >= 6
+            and verified_turns >= 4
+            and contradicted_turns == 0
+            and overall_p >= 0.90
+            and min_proj_p >= 0.65
+        ):
+            return True, (
+                f"Sufficient verified evidence gathered across all core skill areas and projects (author confidence {overall_p:.0%})."
+            )
 
         # Case 3: Pure zero-signal bluffer or prompt-injection attacker across all 4 areas
-        if self.turn >= 6 and verified_turns == 0:
+        if self.turn >= 6 and verified_turns == 0 and overall_p <= 0.30:
             return True, (
-                "All core skill areas and projects were probed without verifiable technical depth; ending interview."
+                f"All core skill areas and projects were probed without verifiable technical depth (author confidence {overall_p:.0%}); ending interview."
             )
 
         # Case 4: Ambiguous / mixed signals -> allow up to turn 8 to resolve before stopping cleanly
         if self.turn >= 8:
             return True, (
-                "Sufficient evidence gathered across core areas, projects, and ambiguity-resolution probes."
+                f"Sufficient evidence gathered across core areas, projects, and ambiguity-resolution probes (author confidence {overall_p:.0%})."
             )
 
         return False, ""
 
-    # 2. SUGGEST (Adaptive State Machine)
+    # 2. SUGGEST (Confidence-Guided Adaptive State Machine)
     def suggest(self) -> dict[str, Any]:
         remaining = [p for p in self.probes if not p.asked]
         has_urgent_fu = any(p.question in self.urgent_followup_questions for p in remaining)
@@ -185,23 +282,42 @@ class MyCopilot:
                 "evidence": [],
             }
 
-        # Adaptive difficulty: if candidate just demonstrated Level 3-4 depth, escalate to Level 3-4 probes
+        # Adaptive difficulty: step up to Level 3-4 probes when candidate just proved strong depth
         escalate_difficulty = self.last_turn_status == "verified" and (self.last_turn_level or 0) >= 3
+        need_sharper_check = self.last_turn_status in {"unclear", "contradicted"}
 
-        def _probe_sort_key(p: ProbeQuestion) -> tuple[int, int, int, int, str]:
+        def _probe_sort_key(p: ProbeQuestion) -> tuple[int, int, int, float, str]:
             urgent_bonus = 1 if p.question in self.urgent_followup_questions else 0
             unasked_area_bonus = 1 if p.area not in self.asked_areas else 0
             unasked_proj_bonus = 1 if p.project not in self.asked_projects else 0
-            effective_priority = p.priority
+
+            proj_prob = _sigmoid(self.project_log_odds.get(p.project, 0.0))
+            proj_doubt = _uncertainty(proj_prob)
+            signal_w = _PROBE_SIGNAL_WEIGHT.get(p.probe_kind, 1.0)
+
+            # Information-gain boost: prefer high-signal probes on whichever project still has the most doubt
+            info_gain_bonus = round(proj_doubt * signal_w * 6.0, 4)
+
+            effective_score = float(p.priority) + info_gain_bonus
             if p.target_requirement and p.target_requirement not in self.asked_jd_reqs:
-                effective_priority += 5
+                effective_score += 5.0
             if escalate_difficulty and p.level >= 3:
-                effective_priority += 4
+                effective_score += 4.0
+            if need_sharper_check and signal_w >= 1.20:
+                effective_score += 3.0
+            if (
+                urgent_bonus == 0
+                and self.last_probe_kind
+                and p.probe_kind == self.last_probe_kind
+                and p.probe_kind != "standard"
+            ):
+                effective_score -= 3.0
+
             return (
                 -urgent_bonus,
                 -unasked_area_bonus,
                 -unasked_proj_bonus,
-                -effective_priority,
+                -round(effective_score, 4),
                 p.question,
             )
 
@@ -343,7 +459,7 @@ class MyCopilot:
                     if bm_ev:
                         ev_items.append(bm_ev)
                     # Enrich generic follow-ups with the concrete matched file:lines anchor
-                    if h.path not in fu_q and "exact file" not in fu_q.lower():
+                    if h.path not in fu_q and "exact file" not in fu_q.lower() and "different part" not in fu_q.lower():
                         fu_q = _one_line(
                             f"Looking specifically at `{h.path}` (lines {h.start_line}-{h.end_line}) in {last_rec.project}, "
                             f"which internal variable, data structure, or edge case handles this and what breaks if it changes?"
@@ -383,6 +499,7 @@ class MyCopilot:
         if self.current_probe:
             self.asked_areas.add(self.current_probe.area)
             self.asked_projects.add(self.current_probe.project)
+            self.last_probe_kind = self.current_probe.probe_kind
             if self.current_probe.target_requirement:
                 self.asked_jd_reqs.add(self.current_probe.target_requirement)
 
@@ -396,6 +513,7 @@ class MyCopilot:
             and self.current_probe.question in self.urgent_followup_questions
         )
         prev_inj_hits = self.judge.answer_injection_hits
+        prev_integrity_flags = self.judge.sycophancy_bluff_count + self.judge.cross_turn_contradictions
 
         feedback = self.judge.evaluate_turn(
             turn=self.turn,
@@ -406,9 +524,14 @@ class MyCopilot:
 
         last_rec = self.judge.turns[-1] if self.judge.turns else None
         had_turn_injection = self.judge.answer_injection_hits > prev_inj_hits
+        had_new_integrity_flag = (
+            self.judge.sycophancy_bluff_count + self.judge.cross_turn_contradictions
+        ) > prev_integrity_flags
+
         if last_rec is not None:
             self.last_turn_level = last_rec.score_level
             self.last_turn_status = last_rec.status
+            self._update_confidence(last_rec, had_new_integrity_flag)
 
         # 1. Contradiction / Sycophancy Trap Follow-Up (highest priority, max 2 per interview)
         if (
@@ -444,7 +567,7 @@ class MyCopilot:
                     )
                 )
 
-        # 2. BM25-Grounded Socratic Drill on Vague / Echo Answers (max 1 per interview; skips placeholders/injections/honest trap admissions)
+        # 2. BM25-Grounded Socratic Drill on Vague / Echo / Off-Topic Answers (max 1 per interview)
         raw_ans = (candidate_answer or "").strip()
         ans_words = re.findall(r"[A-Za-z0-9_./+#-]+", raw_ans)
         if (
@@ -469,7 +592,7 @@ class MyCopilot:
                         ProbeQuestion(
                             question=drill_q,
                             reason=_one_line(
-                                f"Socratic drill on turn {last_rec.turn} vague/echo answer for {last_rec.project}. "
+                                f"Socratic drill on turn {last_rec.turn} unclear answer for {last_rec.project}. "
                                 f"Author expects: concrete internal state/variable | Bluffer: repeats high-level buzzwords."
                             ),
                             area=last_rec.area,
