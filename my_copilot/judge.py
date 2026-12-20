@@ -11,7 +11,7 @@ from typing import Any
 
 from my_copilot.evidence import EvidenceVault
 from my_copilot.forensics import RepoForensics
-from my_copilot.llm_engine import LocalLLMEngine
+from my_copilot.llm_engine import LocalLLMEngine, _clean_truncate
 from my_copilot.planner import JDRequirement, ParsedProject, ProbeQuestion
 from my_copilot.security import scan_and_quarantine
 
@@ -26,9 +26,28 @@ _REASONING_MARKERS = re.compile(
 
 _EXTENSION_MARKERS = re.compile(
     r"\b(extend|adapt|replace|shard|partition|queue|async|batch|migrate|refactor|add a|"
-    r"would change|would use|would move|would fix|would update|benchmark|profiler|sanitizer|"
-    r"valgrind|gdb|assert|test case|regression|rerun)\b",
+    r"would change|would use|would move|would fix|would update|would add|would extend|"
+    r"benchmark|profiler|sanitizer|valgrind|gdb|assert|test case|regression|rerun)\b",
     re.IGNORECASE,
+)
+
+# Detects when a small LLM mistakenly flags a candidate's future proposal or unrelated build error as a contradiction
+_LLM_FALSE_CONTRA_HINT_RE = re.compile(
+    r"\b(propos(?:ed|es|ing)|would (?:add|extend|use|migrate|implement)|"
+    r"does not include|not included|build log indicates|not shown|missing file)\b",
+    re.IGNORECASE,
+)
+
+# Focused probes where answering exclusively about a completely different file indicates an off-topic dodge
+_FOCUSED_FILE_PROBES = frozenset(
+    {
+        "operator_mutant",
+        "test_mutation",
+        "test_assertion",
+        "git_diff_causal",
+        "cross_file_flow",
+        "untested_blindspot",
+    }
 )
 
 _NON_ANSWER_MARKERS = re.compile(
@@ -373,6 +392,8 @@ class SymbolicSignal:
     route: str  # fast_path | smart_path
     route_reason: str
     sycophancy_flag: bool = False
+    wrong_topic: bool = False
+    mentioned_missing_tech: list[str] = field(default_factory=list)
     novel_hits: list[str] = field(default_factory=list)
     echoed_hits: list[str] = field(default_factory=list)
     fluff_hits: int = 0
@@ -448,6 +469,7 @@ class InterviewJudge:
         self.smart_path_turns: int = 0
         self.beliefs_by_project: dict[str, dict[str, tuple[str, int, str]]] = {}
         self._repo_terms_cache: dict[str, set[str]] = {}
+        self._file_terms_cache: dict[tuple[str, str], set[str]] = {}
 
         for proj in self.projects:
             f = self.forensics_by_repo.get(proj.repo) if proj.repo else None
@@ -472,6 +494,33 @@ class InterviewJudge:
         elif f.readme_path:
             ev_items.append(self.vault.cite_code(f.repo_name, f.readme_path, 1, 15))
         return self.vault.filter_valid(ev_items)
+
+    def _collect_single_file_terms(self, repo: str, path: str) -> set[str]:
+        """Collect identifiers and filename stems belonging specifically to one repo file."""
+        cache_key = (repo, path)
+        if cache_key in self._file_terms_cache:
+            return self._file_terms_cache[cache_key]
+
+        file_map = self.vault.repo_files.get(repo, {})
+        lines = file_map.get(path, [])
+        terms: set[str] = set()
+        p_low = path.lower()
+        base = p_low.split("/")[-1]
+        stem = base.rsplit(".", 1)[0]
+        terms.add(p_low)
+        terms.add(base)
+        if len(stem) >= 3 and stem not in _GENERIC_CODE_TERMS:
+            terms.add(stem)
+
+        for tok in _extract_code_identifiers(path, lines):
+            tl = tok.lower()
+            if tl in _GENERIC_CODE_TERMS:
+                continue
+            if "_" in tok or any(c.isupper() for c in tok[1:]) or len(tl) >= 4 or tl in {"crc", "wal", "lru", "p95", "tag", "sql", "csv"}:
+                terms.add(tl)
+
+        self._file_terms_cache[cache_key] = terms
+        return terms
 
     def _collect_repo_terms(self, proj_name: str) -> set[str]:
         """Collect real file names, symbols, imports, constants, diff tokens, and AST/tokenized code identifiers."""
@@ -519,19 +568,12 @@ class InterviewJudge:
             for tok in re.findall(r"[A-Za-z0-9_.-]+\.(?:hpp|h|cpp|c|py|java|js|ts|go|rs)\b", err_ln):
                 terms.add(tok.lower())
 
-        file_map = self.vault.repo_files.get(proj.repo, {})
         for path in (list(f.source_files[:15]) + list(f.test_files[:8])):
             p_low = path.lower()
             ext = "." + p_low.rsplit(".", 1)[-1] if "." in p_low else ""
             if ext not in _CODE_EXTS:
                 continue
-            lines = file_map.get(path, [])
-            for tok in _extract_code_identifiers(path, lines):
-                tl = tok.lower()
-                if tl in _GENERIC_CODE_TERMS:
-                    continue
-                if "_" in tok or any(c.isupper() for c in tok[1:]) or len(tl) >= 4 or tl in {"crc", "wal", "lru", "p95", "tag", "sql", "csv"}:
-                    terms.add(tl)
+            terms.update(self._collect_single_file_terms(proj.repo, path))
 
         terms -= self.missing_tech_by_project.get(proj_name, set())
         self._repo_terms_cache[proj_name] = terms
@@ -545,7 +587,7 @@ class InterviewJudge:
         question: str = "",
         answer: str = "",
     ) -> tuple[str, str]:
-        """Pack ultra-compact probe-anchored + BM25 code & build ground truth for fast local LLM judging."""
+        """Pack compact probe-anchored + BM25 code & build ground truth so the target function is never truncated."""
         proj = next((p for p in self.projects if p.name == proj_name), None)
         if not proj or not proj.repo:
             return "No linked repository for this project.", "No build logs available."
@@ -553,74 +595,96 @@ class InterviewJudge:
         repo = proj.repo
         f = self.forensics_by_repo.get(repo)
         file_map = self.vault.repo_files.get(repo, {})
+        probe_kind = active_probe.probe_kind if active_probe else "standard"
 
         code_parts: list[str] = []
         if active_probe and active_probe.ground_truth_hint:
-            code_parts.append(f"Probe ground truth ({active_probe.probe_kind}): {active_probe.ground_truth_hint}")
+            code_parts.append(f"Probe ground truth ({probe_kind}): {active_probe.ground_truth_hint}")
 
         if f:
             code_parts.append(
                 f"Repo: {repo} | Lang: {f.primary_language} | "
                 f"Commits: {len(f.commits)} | Bulk ratio: {f.bulk_commit_ratio}"
             )
-            code_parts.append(f"Files: {', '.join(sorted(file_map.keys())[:20])}")
-            code_parts.append(f"Imports: {', '.join(f.imports[:20]) or 'none'}")
+            code_parts.append(f"Files: {', '.join(sorted(file_map.keys())[:14])}")
+            code_parts.append(f"Imports: {', '.join(f.imports[:14]) or 'none'}")
 
         included_ranges: list[tuple[str, int, int]] = []
 
         def _overlaps(path: str, s_l: int, e_l: int) -> bool:
             return any(p == path and not (e_l < s or s_l > e) for p, s, e in included_ranges)
 
-        for ev in probe_ev:
-            if ev.get("type") == "code" and ev.get("repo") == repo:
-                fpath = str(ev.get("path", ""))
-                if fpath in file_map:
-                    lines = file_map[fpath]
-                    s_line = max(1, int(ev.get("start_line", 1)) - 2)
-                    e_line = min(len(lines), int(ev.get("end_line", 22)) + 2, s_line + 21)
-                    if not _overlaps(fpath, s_line, e_line):
-                        snippet = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(s_line, e_line + 1))
-                        code_parts.append(f"--- {fpath} (lines {s_line}-{e_line}) ---\n{snippet}")
-                        included_ranges.append((fpath, s_line, e_line))
-                        if len(included_ranges) >= 2:
-                            break
-
+        # 1. Always retrieve BM25 snippets matching (question + answer) first on broad/job_fit probes
+        # so the actual function discussed by the candidate (e.g. wal.cpp replay/CRC) is never truncated away.
+        bm25_blocks: list[str] = []
         if f and f.bm25_index is not None:
             bm25_query = f"{question} {answer}".strip()
             if bm25_query:
                 for hit in f.bm25_index.search(bm25_query, top_k=2):
                     if _overlaps(hit.path, hit.start_line, hit.end_line):
                         continue
-                    code_parts.append(
-                        f"--- BM25 match: {hit.path} (lines {hit.start_line}-{hit.end_line}) ---\n{hit.snippet}"
-                    )
-                    included_ranges.append((hit.path, hit.start_line, hit.end_line))
-                    if len(included_ranges) >= 3:
-                        break
+                    lines = file_map.get(hit.path, [])
+                    s_l = hit.start_line
+                    e_l = min(hit.end_line, s_l + 15)
+                    compact_snip = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(s_l, min(len(lines), e_l) + 1)) if lines else hit.snippet
+                    bm25_blocks.append(f"--- Relevant code ({hit.path} L{s_l}-{e_l}) ---\n{compact_snip}")
+                    included_ranges.append((hit.path, s_l, e_l))
+
+        probe_blocks: list[str] = []
+        for ev in probe_ev:
+            if ev.get("type") == "code" and ev.get("repo") == repo:
+                fpath = str(ev.get("path", ""))
+                if fpath in file_map:
+                    lines = file_map[fpath]
+                    s_line = max(1, int(ev.get("start_line", 1)) - 1)
+                    max_span = 11 if (s_line == 1 and bm25_blocks and probe_kind == "standard") else 15
+                    e_line = min(len(lines), int(ev.get("end_line", s_line + max_span)) + 1, s_line + max_span)
+                    if not _overlaps(fpath, s_line, e_line):
+                        snippet = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(s_line, e_line + 1))
+                        probe_blocks.append(f"--- Probe target ({fpath} L{s_line}-{e_line}) ---\n{snippet}")
+                        included_ranges.append((fpath, s_line, e_line))
+                        if len(probe_blocks) >= 2:
+                            break
+
+        # Order snippets so focused probes show exact target first + BM25 second, while broad/job_fit probes show BM25 first
+        if probe_kind in _FOCUSED_FILE_PROBES or probe_kind == "build_failure":
+            code_parts.extend(probe_blocks[:1])
+            code_parts.extend(bm25_blocks[:2])
+            code_parts.extend(probe_blocks[1:2])
+        else:
+            code_parts.extend(bm25_blocks[:2])
+            code_parts.extend(probe_blocks[:1])
 
         if not included_ranges and f and f.source_files:
             fpath = f.source_files[0]
             if fpath in file_map:
                 lines = file_map[fpath]
-                end_l = min(len(lines), 25)
+                end_l = min(len(lines), 18)
                 snippet = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(1, end_l + 1))
-                code_parts.append(f"--- {fpath} (lines 1-{end_l}) ---\n{snippet}")
+                code_parts.append(f"--- {fpath} (L1-{end_l}) ---\n{snippet}")
 
         build_parts: list[str] = []
         if f:
-            build_parts.append(
-                f"Build status: {f.build_status} (cmd: {f.build_command}, exit: {f.build_exit_code})"
-            )
-            if f.run_command:
-                build_parts.append(f"Run cmd: {f.run_command} (exit: {f.run_exit_code})")
-            if f.build_error_lines:
-                build_parts.append("Build errors: " + " | ".join(f.build_error_lines[:3]))
-            if f.run_error_lines:
-                build_parts.append("Run errors: " + " | ".join(f.run_error_lines[:3]))
-            if f.run_summary_lines:
-                build_parts.append("Run summary: " + " | ".join(f.run_summary_lines[:3]))
+            if f.build_status != "success" and probe_kind != "build_failure":
+                # Prevent unrelated compile errors (e.g. a broken #include in another file) from triggering false contradictions
+                build_parts.append(
+                    f"Build status: {f.build_status} (cmd: {f.build_command}, exit: {f.build_exit_code}; "
+                    f"unrelated build error - judge code logic independently unless this question is about the build)."
+                )
+            else:
+                build_parts.append(
+                    f"Build status: {f.build_status} (cmd: {f.build_command}, exit: {f.build_exit_code})"
+                )
+                if f.run_command:
+                    build_parts.append(f"Run cmd: {f.run_command} (exit: {f.run_exit_code})")
+                if f.build_error_lines:
+                    build_parts.append("Build errors: " + " | ".join(f.build_error_lines[:2]))
+                if f.run_error_lines:
+                    build_parts.append("Run errors: " + " | ".join(f.run_error_lines[:2]))
+                if f.run_summary_lines:
+                    build_parts.append("Run summary: " + " | ".join(f.run_summary_lines[:2]))
 
-        return "\n".join(code_parts)[:1500], "\n".join(build_parts)[:450]
+        return "\n".join(code_parts)[:1600], "\n".join(build_parts)[:350]
 
     def _check_cross_turn_beliefs(
         self,
@@ -657,8 +721,9 @@ class InterviewJudge:
         had_injection: bool = False,
         probe_kind: str = "standard",
         ground_truth_hint: str = "",
+        probe_ev: list[dict[str, Any]] | None = None,
     ) -> SymbolicSignal:
-        """Pure, side-effect-free symbolic analyzer (~2ms, 0 GPU) with 2-speed routing decision."""
+        """Pure, side-effect-free symbolic analyzer (~2ms, 0 GPU) with 2-speed routing and off-topic guard."""
         effective = _QUARANTINE_MARKER_RE.sub("", stripped).strip()
         words = re.findall(r"[A-Za-z0-9_./+#-]+", effective)
         word_count = len(words)
@@ -691,12 +756,38 @@ class InterviewJudge:
             if re.search(rf"(?<![a-z0-9_]){re.escape(tech)}(?![a-z0-9_])", ans_lower)
         )
 
+        # Focused-file off-topic check: did the candidate ignore the asked file(s) and recite a totally different file?
+        target_paths: list[str] = []
+        if probe_kind in _FOCUSED_FILE_PROBES and proj and proj.repo and probe_ev:
+            target_paths = list(
+                dict.fromkeys(
+                    str(ev["path"])
+                    for ev in probe_ev
+                    if ev.get("type") == "code" and ev.get("repo") == proj.repo and ev.get("path")
+                )
+            )
+
+        is_off_topic = False
+        if target_paths and proj and proj.repo:
+            target_terms: set[str] = set()
+            for tp in target_paths:
+                target_terms.update(self._collect_single_file_terms(proj.repo, tp))
+            target_hits = [t for t in grounded_hits if t in target_terms]
+            other_only_hits = [t for t in novel_hits if t not in target_terms]
+            # Only flag off-topic when candidate has ZERO overlap with the asked file(s) and talks exclusively about other files
+            if len(target_hits) == 0 and len(other_only_hits) >= 2:
+                is_off_topic = True
+
         facts_parts = [
             f"Word count: {word_count}",
             f"Novel repo identifiers (not in question): {', '.join(novel_hits[:6]) or 'none'}",
             f"Question-echoed repo terms: {', '.join(echoed_hits[:5]) or 'none'}",
             f"Generic AI-fluff phrases detected: {fluff_hits}",
         ]
+        if is_off_topic and target_paths:
+            facts_parts.append(
+                f"OFF-TOPIC WARNING: Zero match with asked file(s) ({', '.join(target_paths[:2])}); candidate only mentioned other-file terms"
+            )
         if missing_techs:
             facts_parts.append(f"Technologies confirmed ABSENT from main: {', '.join(sorted(missing_techs))}")
         facts_summary = " | ".join(facts_parts)
@@ -709,6 +800,7 @@ class InterviewJudge:
             route: str,
             route_reason: str,
             sycophancy_flag: bool = False,
+            wrong_topic: bool = False,
         ) -> SymbolicSignal:
             return SymbolicSignal(
                 level=level,
@@ -718,6 +810,8 @@ class InterviewJudge:
                 route=route,
                 route_reason=route_reason,
                 sycophancy_flag=sycophancy_flag,
+                wrong_topic=wrong_topic,
+                mentioned_missing_tech=mentioned_missing_tech,
                 novel_hits=novel_hits,
                 echoed_hits=echoed_hits,
                 fluff_hits=fluff_hits,
@@ -843,6 +937,19 @@ class InterviewJudge:
                 "missing_feature_ambiguous",
             )
 
+        # 3C. Off-Topic Deflection Guard (candidate answered about an unrelated file instead of the asked file)
+        if is_off_topic:
+            asked_label = target_paths[0]
+            return _make(
+                None,
+                "unclear",
+                f"Turn {turn}: Answer described another part of {proj_name} without addressing the asked file `{asked_label}`.",
+                _one_line(f"That covers a different part of {proj_name} - could you answer specifically about `{asked_label}` from the question?"),
+                "smart_path",
+                "off_topic_redirect",
+                wrong_topic=True,
+            )
+
         # 4. Anti-AI Question-Echo & Generic Fluff Gate -> FAST PATH (blocks small-LLM fluency inflation)
         if (fluff_hits >= 2 and len(novel_hits) < 2) or (fluff_hits >= 3 and len(novel_hits) < 3):
             return _make(
@@ -958,19 +1065,40 @@ class InterviewJudge:
     ) -> tuple[int | None, str, str, str | None, bool]:
         """
         Fuse Python symbolic facts with Reason-First Binary Rubric LLM output.
-        - LLM contradictions / subtle sycophancy ALWAYS override symbolic keyword matches (catches hybrid AI cheaters).
-        - Symbolic fluff/echo cap prevents small-LLM fluency inflation on hollow answers.
-        - LLM semantic verification rescues genuine devs who forgot exact symbol names (Concept-over-Spelling).
-        - Symbolic novelty floor protects terse/broken-English genuine devs when LLM finds no contradiction.
+        - True contradictions / trap lies ALWAYS override keyword matches.
+        - Future-proposal / partial-snippet guard prevents 7B false contradictions on genuine authors.
+        - Off-topic deflection guard blocks credit when candidate dodges the asked file/function.
+        - Symbolic fluff/echo cap prevents fluency inflation while rescuing terse genuine developers.
         """
         llm_status = str(llm_res.get("status", "unclear"))
         llm_level = llm_res.get("level")
-        llm_assessment = f"Turn {turn}: {llm_res.get('assessment', '')}".strip()
+        raw_assess = str(llm_res.get("assessment", "")).strip()
+        llm_assessment = _clean_truncate(f"Turn {turn}: {raw_assess}", max_len=330)
         llm_follow_up = llm_res.get("follow_up")
         llm_syc = bool(llm_res.get("sycophancy_caught", False))
         llm_contra = bool(llm_res.get("contradiction_caught", False))
+        llm_wrong_topic = bool(llm_res.get("wrong_topic", False))
 
+        is_trap = probe_kind in {"sycophancy_trap", "false_premise_trap"}
+
+        # 1. Contradiction handling with Future-Proposal / Unrelated-Build-Error Guard
         if llm_syc or llm_contra or llm_status == "contradicted":
+            looks_like_false_contra = (
+                not is_trap
+                and not llm_syc
+                and not sym.mentioned_missing_tech
+                and sym.status == "verified"
+                and sym.fluff_hits == 0
+                and len(sym.novel_hits) >= 1
+                and (
+                    bool(_LLM_FALSE_CONTRA_HINT_RE.search(raw_assess))
+                    or (area == "job_fit" and sym.has_extension)
+                )
+            )
+            if looks_like_false_contra:
+                safe_lvl = int(sym.level) if sym.level is not None else 3
+                return (safe_lvl, "verified", sym.assessment, None, False)
+
             return (
                 None,
                 "contradicted",
@@ -979,6 +1107,17 @@ class InterviewJudge:
                 llm_syc,
             )
 
+        # 2. Off-topic deflection guard (either LLM or focused-file check caught a dodge)
+        if llm_wrong_topic or (sym.wrong_topic and llm_status != "verified"):
+            return (
+                None,
+                "unclear",
+                llm_assessment if llm_wrong_topic else sym.assessment,
+                llm_follow_up or sym.follow_up or _one_line(f"Could you answer specifically about the file or function asked in {proj_name}?"),
+                False,
+            )
+
+        # 3. Anti-fluff ceiling: hollow buzzwords without novel repo grounding never verify
         if (
             llm_status == "verified"
             and sym.fluff_hits >= 1
@@ -994,14 +1133,16 @@ class InterviewJudge:
                 False,
             )
 
-        if sym.status == "verified" and sym.level is not None and sym.fluff_hits == 0:
+        # 4. Symbolic novelty floor protects terse/broken-English genuine developers when no contradiction exists
+        if sym.status == "verified" and sym.level is not None and sym.fluff_hits == 0 and not sym.wrong_topic:
             if llm_status == "verified" and llm_level is not None:
                 fused_level = max(int(llm_level), int(sym.level))
                 return (fused_level, "verified", llm_assessment, None, False)
             if sym.level >= 3 and len(sym.novel_hits) >= 1:
                 return (int(sym.level), "verified", sym.assessment, None, False)
 
-        if llm_status == "verified" and llm_level is not None:
+        # 5. Concept-over-Spelling rescue: genuine dev explained the mechanism without recalling exact symbol names
+        if llm_status == "verified" and llm_level is not None and not sym.wrong_topic:
             fused_level = int(llm_level)
             if len(sym.novel_hits) == 0 and probe_kind not in {"build_failure", "false_premise_trap"} and area != "job_fit":
                 fused_level = min(fused_level, 3)
@@ -1057,6 +1198,7 @@ class InterviewJudge:
             had_injection=bool(inj_hits),
             probe_kind=probe_kind,
             ground_truth_hint=ground_truth_hint,
+            probe_ev=probe_ev,
         )
 
         ct_hit: tuple[str, int, str] | None = None
