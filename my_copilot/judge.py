@@ -50,6 +50,15 @@ _FOCUSED_FILE_PROBES = frozenset(
     }
 )
 
+# Common English words that often double as filenames (e.g. store.cpp -> "We store keys...")
+_PLAIN_ENGLISH_STEMS = frozenset(
+    {
+        "store", "table", "state", "entry", "record", "block", "model", "order",
+        "route", "server", "client", "main", "app", "cli", "core", "util",
+        "utils", "base", "common", "helper", "helpers",
+    }
+)
+
 _NON_ANSWER_MARKERS = re.compile(
     r"^\s*(i don'?t know|idk|no idea|not sure|forgot|can'?t remember|pass|skip|none|n/a)\s*[.!?]*\s*$",
     re.IGNORECASE,
@@ -521,6 +530,24 @@ class InterviewJudge:
 
         self._file_terms_cache[cache_key] = terms
         return terms
+    
+    def _collect_window_terms(self, repo: str, path: str, start_line: int, end_line: int) -> set[str]:
+        """Collect concrete code identifiers from just the asked line window (+-12 lines)."""
+        file_map = self.vault.repo_files.get(repo, {})
+        lines = file_map.get(path, [])
+        if not lines:
+            return set()
+        s_idx = max(0, start_line - 13)
+        e_idx = min(len(lines), end_line + 12)
+        window_lines = lines[s_idx:e_idx]
+        terms: set[str] = set()
+        for tok in _extract_code_identifiers(path, window_lines):
+            tl = tok.lower()
+            if tl in _GENERIC_CODE_TERMS:
+                continue
+            if "_" in tok or any(c.isupper() for c in tok[1:]) or len(tl) >= 4 or tl in {"crc", "wal", "lru", "p95", "tag", "sql", "csv"}:
+                terms.add(tl)
+        return terms
 
     def _collect_repo_terms(self, proj_name: str) -> set[str]:
         """Collect real file names, symbols, imports, constants, diff tokens, and AST/tokenized code identifiers."""
@@ -756,26 +783,47 @@ class InterviewJudge:
             if re.search(rf"(?<![a-z0-9_]){re.escape(tech)}(?![a-z0-9_])", ans_lower)
         )
 
-        # Focused-file off-topic check: did the candidate ignore the asked file(s) and recite a totally different file?
-        target_paths: list[str] = []
+        # Focused-file off-topic check: did the candidate ignore the asked code snippet and recite another file?
+        target_code_evs: list[dict[str, Any]] = []
         if probe_kind in _FOCUSED_FILE_PROBES and proj and proj.repo and probe_ev:
-            target_paths = list(
-                dict.fromkeys(
-                    str(ev["path"])
-                    for ev in probe_ev
-                    if ev.get("type") == "code" and ev.get("repo") == proj.repo and ev.get("path")
-                )
-            )
+            target_code_evs = [
+                ev
+                for ev in probe_ev
+                if ev.get("type") == "code" and ev.get("repo") == proj.repo and ev.get("path")
+            ]
+        target_paths = list(dict.fromkeys(str(ev["path"]) for ev in target_code_evs))
 
         is_off_topic = False
-        if target_paths and proj and proj.repo:
-            target_terms: set[str] = set()
-            for tp in target_paths:
-                target_terms.update(self._collect_single_file_terms(proj.repo, tp))
-            target_hits = [t for t in grounded_hits if t in target_terms]
-            other_only_hits = [t for t in novel_hits if t not in target_terms]
-            # Only flag off-topic when candidate has ZERO overlap with the asked file(s) and talks exclusively about other files
-            if len(target_hits) == 0 and len(other_only_hits) >= 2:
+        if target_code_evs and proj and proj.repo:
+            target_file_terms: set[str] = set()
+            target_window_terms: set[str] = set()
+            for ev in target_code_evs:
+                tp = str(ev["path"])
+                target_file_terms.update(self._collect_single_file_terms(proj.repo, tp))
+                target_window_terms.update(
+                    self._collect_window_terms(
+                        proj.repo,
+                        tp,
+                        int(ev.get("start_line", 1)),
+                        int(ev.get("end_line", 25)),
+                    )
+                )
+
+            target_novel_hits = [
+                t for t in novel_hits
+                if t in target_window_terms and t not in _PLAIN_ENGLISH_STEMS
+            ]
+            target_echo_specific = [
+                t for t in echoed_hits
+                if t in target_window_terms and t not in _PLAIN_ENGLISH_STEMS
+            ]
+            other_only_hits = [
+                t for t in novel_hits
+                if t not in target_file_terms and t not in _PLAIN_ENGLISH_STEMS
+            ]
+
+            # Flag off-topic when candidate has zero hits in the asked snippet and only uses terms from other files
+            if len(target_novel_hits) == 0 and len(target_echo_specific) == 0 and len(other_only_hits) >= 2:
                 is_off_topic = True
 
         facts_parts = [
