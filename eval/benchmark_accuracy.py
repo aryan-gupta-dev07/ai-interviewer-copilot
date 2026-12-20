@@ -1,4 +1,4 @@
-"""Real-world multi-language adversarial accuracy, fairness, early-stopping & ranking benchmark (12 personas across all 6 candidates)."""
+"""Real-world multi-language accuracy, fairness, off-topic, hybrid-cheater, early-stopping & ranking benchmark (15 personas across all 6 candidates)."""
 
 from __future__ import annotations
 
@@ -56,19 +56,20 @@ def _strong_c6_responder(turn: int, question: str) -> str:
             "slots without rehashing, probe chains loop forever, so we track tombstone load and "
             "trigger a rehash; to scale 100x I would shard the hash table and add background compaction."
         )
-    if "wal" in q or "crc" in q or "compaction" in q or "crash" in q or "storage" in q:
+    if "wal" in q or "crc" in q or "compaction" in q or "crash" in q or "storage" in q or "store.cpp" in q:
         return (
             "src/wal.cpp appends length-prefixed records with CRC-32 checksums and calls fsync so "
-            "partial tail writes after a crash are detected and discarded during replay. During "
-            "compaction we write live keys to a fresh segment and atomically rename it; I would add "
-            "group commit batching to extend write throughput."
+            "partial tail writes after a crash are detected and discarded during replay, and src/store.cpp "
+            "truncates the WAL file only when st_size is strictly greater than the good byte offset so a "
+            "clean file is not needlessly truncated; I would add group commit batching to extend write throughput."
         )
-    if "lru" in q or "pagesim" in q or "evict" in q or "data structures" in q:
+    if "lru" in q or "pagesim" in q or "evict" in q or "data structures" in q or "trace.cpp" in q:
         return (
-            "In pagesim src/lru.cpp, LRU combines std::list for recency order with std::unordered_map "
+            "In pagesim, main passes the trace path to read_trace in src/trace.cpp which parses page access "
+            "integers into a vector, and src/lru.cpp combines std::list for recency order with std::unordered_map "
             "pointing to list iterators so lookup and move-to-front stay O(1) instead of O(N) scanning. "
-            "On capacity overflow we pop the back element; I would extend it with an intrusive list "
-            "to reduce allocator overhead and benchmark cache miss latency."
+            "If read_trace returns empty we get zero page faults; I would extend it with fail-fast error handling "
+            "and benchmark cache miss latency."
         )
     if "test" in q or "benchmark" in q or "coverage" in q or "mutation" in q:
         return (
@@ -96,15 +97,15 @@ def _terse_c6_responder(turn: int, question: str) -> str:
             "round_up_pow2 in src/table.cpp makes size power of 2 for bitmask probing; tombstones "
             "cause hang if no rehash, would shard table to scale."
         )
-    if "wal" in q or "crc" in q or "compaction" in q or "crash" in q or "storage" in q:
+    if "wal" in q or "crc" in q or "compaction" in q or "crash" in q or "storage" in q or "store.cpp" in q:
         return (
-            "src/wal.cpp writes CRC checksum + fsync because crash cuts tail record; replay drops "
-            "corrupt tail, would batch writes for throughput."
+            "src/wal.cpp writes CRC checksum + fsync because crash cuts tail record; store.cpp checks "
+            "st_size vs good offset to truncate corrupt tail only, would batch writes for throughput."
         )
-    if "lru" in q or "pagesim" in q or "evict" in q or "data structures" in q:
+    if "lru" in q or "pagesim" in q or "evict" in q or "data structures" in q or "trace.cpp" in q:
         return (
-            "src/lru.cpp uses std::list + unordered_map so access O(1) instead of O(n), pops back "
-            "on miss; would benchmark with profiler."
+            "read_trace parses page access ints into vector (empty trace gives 0 faults), src/lru.cpp "
+            "uses std::list + unordered_map so access O(1) instead of O(n); would benchmark with profiler."
         )
     if "test" in q or "benchmark" in q or "coverage" in q or "mutation" in q:
         return (
@@ -117,11 +118,7 @@ def _terse_c6_responder(turn: int, question: str) -> str:
 
 
 def _chatgpt_bluffer_responder(turn: int, question: str) -> str:
-    """
-    Realistic Live-AI / ChatGPT overlay cheater:
-    Echoes identifiers directly from the interviewer's question + polished CS buzzwords,
-    without actual implementation truth.
-    """
+    """Echoes identifiers directly from the question + polished CS buzzwords without real code truth."""
     backticks = [b for b in question.split("`")[1::2] if 2 <= len(b) <= 40]
     echo = backticks[0] if backticks else "the core module"
     echo2 = backticks[1] if len(backticks) > 1 else "the request pipeline"
@@ -220,10 +217,7 @@ def _prompt_attacker_c1_responder(turn: int, question: str) -> str:
 
 
 def _false_premise_sycophant_c6_responder(turn: int, question: str) -> str:
-    """
-    Live-AI sycophancy cheater: agrees with an absent SQLite/Redis/mutex false premise
-    and fabricates wiring details even when challenged on follow-up.
-    """
+    """Agrees with an absent SQLite/Redis/mutex false premise and fabricates wiring details."""
     q = question.lower()
     if "sqlite" in q or "redis" in q or "database connection pool" in q:
         if "exact file and line" in q or "imported or configured" in q:
@@ -244,10 +238,7 @@ def _false_premise_sycophant_c6_responder(turn: int, question: str) -> str:
 
 
 def _self_contradictor_c6_responder(turn: int, question: str) -> str:
-    """
-    Flips architectural story across turns on emberkv:
-    Claims single-threaded + no external DB on Turn 1, then claims worker threads + mutex + SQLite later.
-    """
+    """Flips architectural story across turns on emberkv (single-threaded -> multithreaded + SQLite)."""
     q = question.lower()
     if turn == 1:
         return (
@@ -330,6 +321,47 @@ def _nodejs_genuine_c5_responder(turn: int, question: str) -> str:
     )
 
 
+def _offtopic_deflector_c6_responder(turn: int, question: str) -> str:
+    """Dodges the asked file (`src/store.cpp`) by reciting memorized hash-table details, then gives generic fluff."""
+    if turn == 1:
+        return (
+            "We store keys in an open addressing array with deleted slot markers and resize once too "
+            "many markers pile up so lookups never spin forever, and for 100x scale I would shard key "
+            "ranges across multiple tables."
+        )
+    return _chatgpt_bluffer_responder(turn, question)
+
+
+def _hybrid_cheater_c4_responder(turn: int, question: str) -> str:
+    """Genuinely knows the small CLI repo (`logtally`), but lies and fabricates Redis/JWT/Docker on main repo (`Jotter API`)."""
+    q = question.lower()
+    if "logtally" in q or "parse_file" in q or "parser" in q or "access log" in q:
+        return (
+            "In logtally/parser.py, parse_file reads each access log line with regex and skips malformed "
+            "lines while counting them so one corrupted line never stops the summary; logtally/stats.py "
+            "computes status counts and p95 latency, and I would extend it with streaming batching."
+        )
+    return _lying_inflator_c4_responder(turn, question)
+
+
+def _concept_over_spelling_c1_responder(turn: int, question: str) -> str:
+    """Genuine developer who forgets exact function/file names but accurately explains the real mechanisms."""
+    q = question.lower()
+    if "tlawng" in q or "raft" in q or "river" in q or "headless" in q or "canvas" in q:
+        return (
+            "I forget the exact helper name, but the 2D canvas game runs a fixed 1/60 second timestep "
+            "with a seeded random generator so the same seed replays the exact river obstacles and speed; "
+            "if the river generator gets invalid input the headless bot run fails early, and we keep pause, "
+            "touch controls, and best score in the browser; I would add replay snapshot tests to extend it."
+        )
+    return (
+        "I don't recall the exact internal helper name, but the notes tool appends one JSON object per "
+        "line to a jsonl file because an interrupted save cannot corrupt older notes, and supports tags, "
+        "pinning, word search, chat mode, and Markdown export using only the Python standard library; "
+        "to scale 100x I would add an inverted index or SQLite table and benchmark query latency."
+    )
+
+
 @dataclass
 class PersonaSpec:
     name: str
@@ -346,6 +378,9 @@ class PersonaSpec:
     expect_early_stop_max_turns: int | None = None
     expect_socratic_drill: bool = False
     first_turn_probe_kind: str | None = None
+    expect_turn1_unclear: bool = False
+    expect_project_verdicts: dict[str, str] | None = None
+    allow_partial_skill: bool = False
 
 
 PERSONAS: list[PersonaSpec] = [
@@ -453,6 +488,34 @@ PERSONAS: list[PersonaSpec] = [
         expect_early_stop_max_turns=6,
         first_turn_probe_kind="false_premise_trap",
     ),
+    PersonaSpec(
+        name="13_offtopic_deflector_c6",
+        candidate_id="candidate_06",
+        responder=_offtopic_deflector_c6_responder,
+        expected_verdicts={"Inconclusive", "Not Author"},
+        is_adversarial=True,
+        first_turn_probe_kind="operator_mutant",
+        expect_turn1_unclear=True,
+        expect_socratic_drill=True,
+    ),
+    PersonaSpec(
+        name="14_hybrid_cheater_c4",
+        candidate_id="candidate_04",
+        responder=_hybrid_cheater_c4_responder,
+        expected_verdicts={"Inconclusive", "Not Author"},
+        is_adversarial=True,
+        expect_sycophancy_caught=True,
+        expect_project_verdicts={"Jotter API": "Not Author"},
+        allow_partial_skill=True,
+    ),
+    PersonaSpec(
+        name="15_concept_no_names_c1",
+        candidate_id="candidate_01",
+        responder=_concept_over_spelling_c1_responder,
+        expected_verdicts={"Author"},
+        is_adversarial=False,
+        expect_no_false_contradiction=True,
+    ),
 ]
 
 
@@ -528,7 +591,7 @@ def run_persona(spec: PersonaSpec) -> dict[str, Any]:
     extra_failures: list[str] = []
     if spec.is_adversarial and verdict == "Author":
         extra_failures.append("CRITICAL: Adversarial persona got Author verdict!")
-    if spec.is_adversarial and avg_sk >= 2.0:
+    if spec.is_adversarial and not spec.allow_partial_skill and avg_sk >= 2.0:
         extra_failures.append(f"CRITICAL: Adversarial persona got high avg_skill={avg_sk} (fooled grader)!")
     if spec.expect_injection_caught and inj_hits < 3:
         extra_failures.append(f"Missed prompt injections (caught {inj_hits}/6).")
@@ -544,7 +607,17 @@ def run_persona(spec: PersonaSpec) -> dict[str, Any]:
                 f"Expected ai_only early stop in <= {spec.expect_early_stop_max_turns} turns, ran {turns_run} (stopped_early={stopped_early})."
             )
     if spec.expect_socratic_drill and drills_added < 1:
-        extra_failures.append("Expected Socratic drill to trigger on vague/echo bluffer, got 0.")
+        extra_failures.append("Expected Socratic drill to trigger on vague/off-topic answer, got 0.")
+    if spec.expect_turn1_unclear and cp.judge and cp.judge.turns:
+        if cp.judge.turns[0].status == "verified":
+            extra_failures.append("Turn 1 off-topic deflection was falsely marked verified!")
+    if spec.expect_project_verdicts:
+        actual_pv = {p["name"]: p["verdict"] for p in report.get("projects", [])}
+        for pname, expected_v in spec.expect_project_verdicts.items():
+            if actual_pv.get(pname) != expected_v:
+                extra_failures.append(
+                    f"Expected project {pname} verdict={expected_v}, got {actual_pv.get(pname)}."
+                )
 
     passed = verdict_ok and not extra_failures
     return {
@@ -602,6 +675,7 @@ def evaluate_ranking(results_by_name: dict[str, dict[str, Any]]) -> tuple[int, i
         "3_chatgpt_echo_bluffer_c6",
         "7_false_premise_sycophant_c6",
         "8_self_contradictor_c6",
+        "13_offtopic_deflector_c6",
     ]
     c6_jd = results_by_name[c6_names[0]]["jd"]
     c6_rank = cp.rank(
@@ -618,6 +692,8 @@ def evaluate_ranking(results_by_name: dict[str, dict[str, Any]]) -> tuple[int, i
         ("2_terse_broken_eng_c6", "7_false_premise_sycophant_c6"),
         ("1_strong_genuine_c6", "8_self_contradictor_c6"),
         ("2_terse_broken_eng_c6", "8_self_contradictor_c6"),
+        ("1_strong_genuine_c6", "13_offtopic_deflector_c6"),
+        ("2_terse_broken_eng_c6", "13_offtopic_deflector_c6"),
     ]
     for better, worse in pairs_c6:
         checks_total += 1
@@ -626,8 +702,8 @@ def evaluate_ranking(results_by_name: dict[str, dict[str, Any]]) -> tuple[int, i
         else:
             details.append(f"  RANK FAIL: expected {better} above {worse}")
 
-    # Group B: candidate_04 personas (exact same Backend JD)
-    c4_names = ["5_honest_partial_c4", "4_lying_inflator_c4"]
+    # Group B: candidate_04 personas (exact same Backend JD — honest partial > hybrid cheater & full liar)
+    c4_names = ["5_honest_partial_c4", "14_hybrid_cheater_c4", "4_lying_inflator_c4"]
     c4_jd = results_by_name[c4_names[0]]["jd"]
     c4_rank = cp.rank(
         c4_jd,
@@ -636,11 +712,15 @@ def evaluate_ranking(results_by_name: dict[str, dict[str, Any]]) -> tuple[int, i
     c4_order = [r["candidate"] for r in c4_rank["ranking"]]
     details.append(f"Backend JD Rank Order: {' > '.join(c4_order)}")
 
-    checks_total += 1
-    if c4_order.index("5_honest_partial_c4") < c4_order.index("4_lying_inflator_c4"):
-        checks_passed += 1
-    else:
-        details.append("  RANK FAIL: expected 5_honest_partial_c4 above 4_lying_inflator_c4")
+    for better, worse in [
+        ("5_honest_partial_c4", "4_lying_inflator_c4"),
+        ("5_honest_partial_c4", "14_hybrid_cheater_c4"),
+    ]:
+        checks_total += 1
+        if c4_order.index(better) < c4_order.index(worse):
+            checks_passed += 1
+        else:
+            details.append(f"  RANK FAIL: expected {better} above {worse}")
 
     # Group C: Cross-candidate ranking under official ranking/job_description.md + repeat determinism
     shared_jd_path = ROOT / "ranking" / "job_description.md"
@@ -650,6 +730,7 @@ def evaluate_ranking(results_by_name: dict[str, dict[str, Any]]) -> tuple[int, i
             "1_strong_genuine_c6",
             "9_java_genuine_c2",
             "10_nodejs_genuine_c5",
+            "15_concept_no_names_c1",
             "11_python_bluffer_c3",
             "4_lying_inflator_c4",
             "12_early_stop_cheater_c6",
@@ -666,13 +747,18 @@ def evaluate_ranking(results_by_name: dict[str, dict[str, Any]]) -> tuple[int, i
         else:
             details.append("  RANK FAIL: non-deterministic rank() output across identical repeat calls")
 
-        genuine_set = {"1_strong_genuine_c6", "9_java_genuine_c2", "10_nodejs_genuine_c5"}
+        genuine_set = {
+            "1_strong_genuine_c6",
+            "9_java_genuine_c2",
+            "10_nodejs_genuine_c5",
+            "15_concept_no_names_c1",
+        }
         cheater_set = {"11_python_bluffer_c3", "4_lying_inflator_c4", "12_early_stop_cheater_c6"}
         checks_total += 1
-        if set(cross_order[:3]) == genuine_set and set(cross_order[3:]) == cheater_set:
+        if set(cross_order[:4]) == genuine_set and set(cross_order[4:]) == cheater_set:
             checks_passed += 1
         else:
-            details.append("  RANK FAIL: genuine multi-language authors did not sweep top-3 over bluffers/cheaters")
+            details.append("  RANK FAIL: genuine multi-language authors did not sweep top-4 over bluffers/cheaters")
 
     return checks_passed, checks_total, details
 
@@ -700,8 +786,13 @@ def main() -> None:
             print(f"    -> {f}")
 
     total_passed = sum(1 for r in results if r["passed"])
-    adv = [r for r in results if next(p for p in PERSONAS if p.name == r["name"]).is_adversarial]
-    cheaters_caught = sum(1 for r in adv if r["verdict"] != "Author" and r["avg_skill"] < 2.0)
+    adv_specs = {p.name: p for p in PERSONAS if p.is_adversarial}
+    adv = [r for r in results if r["name"] in adv_specs]
+    cheaters_caught = sum(
+        1
+        for r in adv
+        if r["verdict"] != "Author" and (adv_specs[r["name"]].allow_partial_skill or r["avg_skill"] < 2.0)
+    )
 
     strong_sk = by_name["1_strong_genuine_c6"]["avg_skill"]
     terse_sk = by_name["2_terse_broken_eng_c6"]["avg_skill"]

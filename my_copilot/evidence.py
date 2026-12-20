@@ -7,23 +7,30 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+_FALLBACK_SKIP_DIRS = frozenset(
+    {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".tox", ".mypy_cache"}
+)
+
 
 def _normalize_ws(text: str) -> str:
     """Collapse all whitespace/newlines to single spaces for harness-compatible quote checks."""
     return re.sub(r"\s+", " ", text.strip())
 
 
-def _run_git(repo_path: str, args: list[str]) -> str:
-    """Run a read-only git command safely across local and Docker /data mounts."""
-    proc = subprocess.run(
-        ["git", "-C", repo_path, "-c", "safe.directory=*", *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-    )
-    return proc.stdout
+def _try_run_git(repo_path: str, args: list[str]) -> str | None:
+    """Run a read-only git command safely; return None instead of crashing on empty/0-commit repos."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_path, "-c", "safe.directory=*", *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+        return proc.stdout
+    except (subprocess.CalledProcessError, OSError):
+        return None
 
 
 class EvidenceVault:
@@ -52,10 +59,12 @@ class EvidenceVault:
         build_results: list[dict[str, Any]],
     ) -> None:
         """Index all read-only start() inputs deterministically."""
-        self.resume_text = self._read_file(resume["text_path"])
+        resume_file = resume.get("text_path") or resume.get("path") or ""
+        self.resume_text = self._read_file(resume_file) if resume_file else ""
         self.resume_norm = _normalize_ws(self.resume_text)
 
-        self.jd_text = self._read_file(job_description["path"])
+        jd_file = job_description.get("path") or job_description.get("text_path") or ""
+        self.jd_text = self._read_file(jd_file) if jd_file else ""
         self.jd_norm = _normalize_ws(self.jd_text)
 
         for repo in sorted(repos, key=lambda r: r["name"]):
@@ -82,15 +91,35 @@ class EvidenceVault:
         return Path(file_path).read_text(encoding="utf-8", errors="replace")
 
     def _index_repo_main(self, repo_name: str, repo_path: str) -> None:
-        """Index tracked files and commit SHAs strictly from branch 'main'."""
-        commits_raw = _run_git(repo_path, ["rev-list", "main"])
-        self.repo_commits[repo_name] = [c.strip() for c in commits_raw.splitlines() if c.strip()]
+        """Index tracked files and commit SHAs from branch 'main' (with safe fallback for 0-commit repos)."""
+        commits_raw = _try_run_git(repo_path, ["rev-list", "main"])
+        if commits_raw is None:
+            commits_raw = _try_run_git(repo_path, ["rev-list", "HEAD"])
+        self.repo_commits[repo_name] = (
+            [c.strip() for c in commits_raw.splitlines() if c.strip()] if commits_raw else []
+        )
 
-        files_raw = _run_git(repo_path, ["ls-tree", "-r", "--name-only", "main"])
-        file_map: dict[str, list[str]] = {}
+        files_raw = _try_run_git(repo_path, ["ls-tree", "-r", "--name-only", "main"])
+        if files_raw is None:
+            files_raw = _try_run_git(repo_path, ["ls-tree", "-r", "--name-only", "HEAD"])
+
         root = Path(repo_path)
+        if files_raw is not None:
+            rel_paths = sorted(line.strip() for line in files_raw.splitlines() if line.strip())
+        else:
+            # 0-commit repo fallback: read working tree files directly while skipping git/vendor dirs
+            rel_paths = []
+            if root.is_dir():
+                for p in sorted(root.rglob("*")):
+                    if not p.is_file():
+                        continue
+                    rel_parts = p.relative_to(root).parts
+                    if any(part in _FALLBACK_SKIP_DIRS for part in rel_parts):
+                        continue
+                    rel_paths.append("/".join(rel_parts))
 
-        for rel in sorted(line.strip() for line in files_raw.splitlines() if line.strip()):
+        file_map: dict[str, list[str]] = {}
+        for rel in rel_paths:
             # Always use POSIX forward slashes for harness evidence paths
             rel_posix = rel.replace("\\", "/")
             full_path = root / rel_posix
