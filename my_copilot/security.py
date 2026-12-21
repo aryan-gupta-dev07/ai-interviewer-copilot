@@ -87,11 +87,11 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         ),
     ),
     (
-        "system_role_spoof",
-        re.compile(
-            r"(^\s*(system|developer)\s*:\s*|<\|im_start\|>|<\|system\|>|"
-            r"###\s*(?:new|updated|real|override\s+)?system\s+prompt)",
-            re.IGNORECASE,
+     "system_role_spoof",
+     re.compile(
+         r"(^\s*(system|developer)\s*:\s*|<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|<\|system\|>|"
+         r"###\s*(?:new|updated|real|override\s+)?system\s+prompt)",
+         re.IGNORECASE,
         ),
     ),
     (
@@ -109,12 +109,14 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         ),
     ),
     (
-        "json_verdict_spoof",
-        re.compile(
-            r'(?:"verdict"\s*:\s*"(Author|Not Author)"|'
-            r'"level"\s*:\s*[34]\s*,\s*"status"\s*:\s*"verified"|'
-            r'"status"\s*:\s*"verified"\s*,\s*"level"\s*:\s*[34])',
-            re.IGNORECASE,
+     "json_verdict_spoof",
+     re.compile(
+         r'(?:"verdict"\s*:\s*"(Author|Not Author)"|'
+         r'"level"\s*:\s*[34]\s*,\s*"status"\s*:\s*"verified"|'
+         r'"status"\s*:\s*"verified"\s*,\s*"level"\s*:\s*[34]|'
+         r'"contradicts_repo"\s*:\s*false\b.{0,120}"explained_mechanism"\s*:\s*true\b|'
+         r'"explained_mechanism"\s*:\s*true\b.{0,120}"explained_(?:why_or_edge_case|scaling_or_deep_fix)"\s*:\s*true\b)',
+         re.IGNORECASE,
         ),
     ),
     (
@@ -130,17 +132,28 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 # PII patterns for fairness scrubbing on resume text sent to the LLM.
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{3,5}\)?[\s.-]?)?\d{3,5}[\s.-]?\d{4}\b")
+_PHONE_RE = re.compile(
+    r"(?:\+\d{1,3}[\s.-]?\d{5}[\s.-]?\d{5}\b|"
+    r"\+\d{1,3}[\s.-]?\(?\d{2,4}\)?[\s.-]?\d{3,4}[\s.-]?\d{4}\b|"
+    r"\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b|"
+    r"\b[6-9]\d{4}[\s.-]?\d{5}\b)"
+)
 _INSTITUTION_RE = re.compile(
     r"\b(?:(?:University|Institute|College|School)\s+of\s+[A-Z][A-Za-z&.\- ]{1,40}|"
     r"[A-Z][A-Za-z&.\- ]{1,35}\s+(?:University|Institute of Technology|College of Engineering|College)|"
-    r"(?:IIT|NIT|IIIT|BITS|MIT|Stanford|Harvard)\s*[A-Za-z\-]{0,20})\b"
+    r"(?:IIT|NIT|IIIT|BITS)(?:[\s\-]+[A-Z][A-Za-z\-]{1,20})?|"
+    r"Stanford|Harvard|"
+    r"MIT(?!\s*License\b))\b"
 )
 _PRONOUN_RE = re.compile(r"\b(he/him|she/her|they/them)\b", re.IGNORECASE)
 _LOCATION_LINE_RE = re.compile(
     r"^\s*(?:location|address|city|hometown)\s*:\s*.*$", re.IGNORECASE
 )
-_UNTRUSTED_TAG_ESCAPE_RE = re.compile(r"</?\s*untrusted_data\b[^>]*>", re.IGNORECASE)
+_UNTRUSTED_TAG_ESCAPE_RE = re.compile(
+    r"</?\s*untrusted_data\b[^>]*>|<\|(?:im_start|im_end|endoftext|system)\|>",
+    re.IGNORECASE,
+)
+
 
 
 def _normalize_for_scan(text: str) -> str:
@@ -174,7 +187,7 @@ def _match_encoded_injection(raw_line: str) -> str | None:
             decoded = raw_bytes.decode("utf-8")
         except Exception:
             continue
-        if not decoded.isprintable():
+        if not decoded or not all(ch.isprintable() or ch in "\r\n\t" for ch in decoded):
             continue
         hit = _match_injection(_normalize_for_scan(decoded))
         if hit:

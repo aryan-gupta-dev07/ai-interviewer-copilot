@@ -72,10 +72,14 @@ def _requirement_weight(req_text: str, optional_jd_lines: list[str]) -> float:
     if optional_jd_lines:
         req_tokens = set(re.findall(r"[a-z0-9_+#.-]{3,}", low))
         for opt_line in optional_jd_lines:
-            if low[:35] in opt_line or opt_line[:35] in low:
+            if (len(low) >= 20 and low[:35] in opt_line) or (len(opt_line) >= 20 and opt_line[:35] in low):
                 return 0.5
             opt_tokens = set(re.findall(r"[a-z0-9_+#.-]{3,}", opt_line))
-            if req_tokens and len(req_tokens & opt_tokens) / max(1, len(req_tokens)) >= 0.6:
+            overlap = req_tokens & opt_tokens
+            if overlap and (
+                (len(overlap) / max(1, len(req_tokens | opt_tokens)) >= 0.5)
+                or (len(overlap) >= 2 and len(overlap) / max(1, len(req_tokens)) >= 0.6)
+            ):
                 return 0.5
     return 1.0
 
@@ -238,7 +242,7 @@ def _score_report(
         (0.35 * skill_cov) + (0.25 * jf_cov) + (0.25 * proj_cov) + (0.15 * ev_factor),
         3,
     )
-    confidence_bonus = confidence * 6.0
+    confidence_bonus = (confidence * 6.0) if verdict != "Not Author" else 0.0
 
     total = round(
         base_score
