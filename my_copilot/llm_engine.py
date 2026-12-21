@@ -131,7 +131,7 @@ def score_rubric(rubric: dict[str, bool], probe_kind: str = "standard") -> dict[
             "contradiction_caught": True,
             "wrong_topic": False,
         }
-    if contradicts:
+    if contradicts and not wrong_topic:
         return {
             "status": "contradicted",
             "level": None,
@@ -446,7 +446,21 @@ class LocalLLMEngine:
             "max_tokens": max_tokens,
         }
 
+        req_keys = set(schema.get("required", [])) if isinstance(schema, dict) else set()
         try:
+            self.calls_made += 1
+            resp = self._llm.create_chat_completion(**decode_kwargs)
+            content = resp["choices"][0]["message"]["content"] or ""
+            parsed = _extract_json(content)
+            if parsed and req_keys.issubset(parsed.keys()):
+                return parsed
+
+            # Fallback to strict grammar schema only if fast plain-JSON missed a key or failed to parse
+            if hasattr(self._llm, "reset"):
+                try:
+                    self._llm.reset()
+                except Exception:
+                    pass
             self.calls_made += 1
             try:
                 resp = self._llm.create_chat_completion(
@@ -520,11 +534,12 @@ class LocalLLMEngine:
             "3. PARTIAL-SNIPPET RULE (CRITICAL): The repo excerpt below is only PART of the codebase. Set contradicts_repo=true ONLY when the candidate "
             "directly contradicts a visible line/build error OR claims a feature explicitly listed as ABSENT from main. "
             "Never set contradicts_repo=true just because a detail lives in another part of the repo not shown.\n"
-            "4. OFF-TOPIC RULE: Set answered_wrong_topic=true if the candidate ignores the asked file/function/bug and recites a completely unrelated part of the project.\n"
+            "4. OFF-TOPIC RULE: Set answered_wrong_topic=true and contradicts_repo=false if the candidate ignores the asked file/function/bug and recites a completely unrelated part of the project (off-topic is NOT a repo contradiction).\n"
             "5. ANTI-ECHO: Repeating names from the Question + generic buzzwords ('abstraction layer', 'scalability', 'space-time trade-off') -> only_echoed_or_vague=true, explained_mechanism=false.\n"
             "6. FAIRNESS: Ignore short/broken English or forgotten exact names; if the real technical mechanism is accurate, set explained_mechanism=true.\n"
             f"7. {probe_rule}\n"
-            "8. Write 1 concise sentence (<=30 words) in 'reasoning' FIRST, then set all booleans, then 'follow_up' (null if verified strong). Output ONLY valid JSON."
+            "8. Write 1 concise sentence (<=25 words) in 'reasoning' FIRST, then set all booleans, then 'follow_up' (null if verified strong). Output ONLY ONE valid JSON object with ALL 10 keys:\n"
+            '{"reasoning":"...","contradicts_repo":false,"agreed_with_false_premise":false,"rejected_false_premise":false,"answered_wrong_topic":false,"only_echoed_or_vague":false,"explained_mechanism":false,"explained_why_or_edge_case":false,"explained_scaling_or_deep_fix":false,"follow_up":null}' 
         )
 
         safe_answer = wrap_untrusted(sanitized_answer[:1100], "candidate_answer")

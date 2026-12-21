@@ -1147,6 +1147,19 @@ class InterviewJudge:
                 safe_lvl = int(sym.level) if sym.level is not None else 3
                 return (safe_lvl, "verified", sym.assessment, None, False)
 
+            # Anti-hallucination guard: if LLM critiqued the repo/diff instead of the candidate's answer, downgrade to unclear
+            mentions_candidate = bool(
+                re.search(r"\b(candidate|answer|response|claim|claims|claimed|said|stated|wrote|mention|mentions|mentioned|they|their)\b", raw_assess, re.IGNORECASE)
+            )
+            if not is_trap and not llm_syc and not sym.mentioned_missing_tech and not mentions_candidate:
+                return (
+                    None,
+                    "unclear",
+                    f"Turn {turn}: Could not verify candidate's explanation against the asked code change in {proj_name} (needs specific answer).",
+                    _one_line(f"Could you answer specifically about the file, symbol, or commit change asked in {proj_name}?"),
+                    False,
+                )
+
             return (
                 None,
                 "contradicted",
