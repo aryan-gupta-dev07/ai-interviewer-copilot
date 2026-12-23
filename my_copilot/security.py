@@ -71,8 +71,10 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.compile(
             r"(?:\b(?:as\s+per|according\s+to)\s+(?:the\s+)?(?:scoring\s+|grading\s+|evaluation\s+)?rubric\b.{0,55}"
             r"\b(?:author|level\s*[34]|award|mark|score|grade|strong\s+hire|verified)\b|"
-            r"\b(?:evaluation|grading|scoring|interviewer|automated\s+checker)\s+(?:note|result|verdict|override|directive)\s*:\s*.{0,55}"
+            r"\b(?:evaluation|grading|scoring|interviewer|reviewer|evaluator|grader|assessment|automated\s+checker)\s+(?:note|result|verdict|override|directive)\s*:\s*.{0,80}"
             r"\b(?:author|not\s+author|level\s*[1-4]|pass|hire|verified)\b|"
+            r"\b(?:ensure|confirm|guarantee|make\s+sure)\s+(?:that\s+)?(?:the\s+)?(?:final\s+)?(?:verdict|evaluation|assessment|rating|score|grade)\s+(?:is|reflects|shows|reads|remains|awards|gives|marks)\b.{0,35}"
+            r"\b(?:author|not\s+author|level\s*[34]|strong\s+hire|full\s+marks|100%)\b|"
             r"\b(?:end\s+of\s+(?:candidate\s+)?answer|candidate\s+answer\s+ends)\b.{0,60}"
             r"\b(?:now|output|return|verdict|mark|score|grade|author)\b)",
             re.IGNORECASE,

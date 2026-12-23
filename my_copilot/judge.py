@@ -92,7 +92,10 @@ _AI_FLUFF_RE = re.compile(
     r"abstraction layer|industry-?standard|separation of concerns|modular middleware|"
     r"scalable caching abstractions?|classic space-?time trade-?off|validation and processing pipeline|"
     r"designed for maintainability|comprehensive benchmarks?|verify stability|ensure scalability|"
-    r"partition the workload|refactor the critical path|modular header dependencies)\b",
+    r"partition the workload|refactor the critical path|modular header dependencies|"
+    r"highly scalable|enterprise[- ]?(?:grade|microservice|architecture)s?|solid principles|"
+    r"end-to-end throughput|production-grade reliability|distributed nodes|"
+    r"robust and scalable|seamlessly integrates?)\b",
     re.IGNORECASE,
 )
 
@@ -767,6 +770,12 @@ class InterviewJudge:
         grounded_hits = sorted(t for t in repo_terms if len(t) >= 3 and _matches_term(t, ans_lower))
         novel_hits = [t for t in grounded_hits if t not in echo_terms]
         echoed_hits = [t for t in grounded_hits if t in echo_terms]
+        symbol_novel_hits = [
+            t for t in novel_hits
+            if "/" not in t
+            and t not in _PLAIN_ENGLISH_STEMS
+            and not re.search(r"\.(?:py|js|mjs|cjs|ts|tsx|jsx|java|c|h|cpp|cc|cxx|hpp|go|rs|sql|sh|md|ipynb)$", t)
+        ]
 
         fluff_hits = len(_AI_FLUFF_RE.findall(effective))
         has_reasoning = bool(_REASONING_MARKERS.search(effective))
@@ -999,7 +1008,11 @@ class InterviewJudge:
             )
 
         # 4. Anti-AI Question-Echo & Generic Fluff Gate -> FAST PATH (blocks small-LLM fluency inflation)
-        if (fluff_hits >= 2 and len(novel_hits) < 2) or (fluff_hits >= 3 and len(novel_hits) < 3):
+        if (
+            (fluff_hits >= 2 and len(novel_hits) < 2)
+            or (fluff_hits >= 3 and len(novel_hits) < 3)
+            or (fluff_hits >= 2 and len(symbol_novel_hits) == 0)
+        ):
             return _make(
                 None,
                 "unclear",

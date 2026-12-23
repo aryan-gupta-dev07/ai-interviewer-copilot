@@ -1495,6 +1495,33 @@ def _compile_probes_for_project(
             )
         )
 
+    # Probe B1b (Multi-Author / Fork Scope Check): Neutral probe only when >=2 git authors exist
+    if forensics.unique_author_count >= 2 and forensics.commits:
+        c0 = forensics.commits[0]
+        ev = vault.filter_valid([vault.cite_commit(repo, c0.sha), anchor_ev])
+        top_pct = int(round(forensics.dominant_author_commit_ratio * 100))
+        probes.append(
+            ProbeQuestion(
+                question=_one_line(
+                    f"In {project.name}, git history shows {forensics.unique_author_count} contributors (top contributor: {top_pct}% of commits) - which exact modules or commits in `{anchor_file or repo}` did you personally author versus collaborate on or inherit?"
+                ),
+                reason=_one_line(
+                    f"Multi-author/fork scope probe ({repo}, {forensics.unique_author_count} authors). Author expects: clear personal module boundary & concrete change | Bluffer: vague claims of sole ownership."
+                ),
+                area="ownership",
+                project=project.name,
+                level=3,
+                priority=76 + rank_bonus,
+                evidence=ev,
+                probe_kind="multi_author_scope",
+                ground_truth_hint=(
+                    f"Multi-author repo ({forensics.unique_author_count} contributors, "
+                    f"top commit share {forensics.dominant_author_commit_ratio}, "
+                    f"top line share {forensics.dominant_author_line_ratio}) in {anchor_file or repo}"
+                ),
+            )
+        )
+    
     # Probe B2 (Deep Code Intelligence): Multi-Commit Design Evolution
     if forensics.commit_evolutions:
         evo: CommitEvolution = next(

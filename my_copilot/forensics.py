@@ -379,6 +379,7 @@ class CommitInfo:
     added: int = 0
     deleted: int = 0
     files: list[str] = field(default_factory=list)
+    author_key: str = ""
 
 
 @dataclass
@@ -558,6 +559,8 @@ class RepoForensics:
     operator_mutants: list[OperatorMutant] = field(default_factory=list)
     test_assertions: list[TestAssertionAnchor] = field(default_factory=list)
     style_shifts: list[StyleShiftSignal] = field(default_factory=list)
+    dominant_author_commit_ratio: float = 1.0
+    dominant_author_line_ratio: float = 1.0
 
 
 def _is_junk_path(rel_path: str) -> bool:
@@ -617,7 +620,7 @@ def _analyze_git(repo_name: str, repo_path: str) -> tuple[list[CommitInfo], int,
         return [], 0, []
 
     commits: list[CommitInfo] = []
-    authors: set[str] = set()
+    author_map: dict[str, str] = {}
     hits: list[InjectionHit] = []
     current: CommitInfo | None = None
 
@@ -626,7 +629,9 @@ def _analyze_git(repo_name: str, repo_path: str) -> tuple[list[CommitInfo], int,
             parts = line.split("|", 4)
             if len(parts) == 5:
                 _, sha, ts_str, author_email, subject = parts
-                authors.add(author_email.strip().lower())
+                norm_email = author_email.strip().lower()
+                if norm_email not in author_map:
+                    author_map[norm_email] = f"author_{len(author_map) + 1}"
                 clean_subj, subj_hits = scan_and_quarantine(
                     subject, source=f"{repo_name}:commit:{sha[:7]}"
                 )
@@ -635,6 +640,7 @@ def _analyze_git(repo_name: str, repo_path: str) -> tuple[list[CommitInfo], int,
                     sha=sha.strip(),
                     timestamp=int(ts_str) if ts_str.isdigit() else 0,
                     subject=clean_subj.strip(),
+                    author_key=author_map[norm_email],
                 )
                 commits.append(current)
         elif current is not None and "\t" in line:
@@ -647,7 +653,7 @@ def _analyze_git(repo_name: str, repo_path: str) -> tuple[list[CommitInfo], int,
                     current.deleted += int(del_s)
                 current.files.append(fpath.strip().replace("\\", "/"))
 
-    return commits, len(authors), hits
+    return commits, len(author_map), hits
 
 
 def _is_test_file(rel_path: str) -> bool:
@@ -1941,6 +1947,23 @@ def analyze_repository(
     max_added = max((c.added for c in commits), default=0)
     bulk_ratio = round(max_added / total_added, 3) if total_added > 0 else 0.0
 
+    author_commit_counts: dict[str, int] = {}
+    author_added_counts: dict[str, int] = {}
+    for c in commits:
+        akey = c.author_key or "author_1"
+        author_commit_counts[akey] = author_commit_counts.get(akey, 0) + 1
+        author_added_counts[akey] = author_added_counts.get(akey, 0) + c.added
+    dominant_commit_ratio = (
+        round(max(author_commit_counts.values()) / len(commits), 3)
+        if commits and author_commit_counts
+        else 1.0
+    )
+    dominant_line_ratio = (
+        round(max(author_added_counts.values()) / total_added, 3)
+        if total_added > 0 and author_added_counts
+        else dominant_commit_ratio
+    )
+
     bugfix_commits = [c for c in commits if _BUGFIX_MSG_RE.search(c.subject)]
 
     diff_hunks, diff_hits = _extract_commit_diffs(
@@ -2029,6 +2052,17 @@ def analyze_repository(
             }
         )
 
+    if unique_authors >= 2 and commits:
+        heuristics.append(
+            {
+                "name": f"Multi-author commit distribution in {repo_name}",
+                "raw_value": f"authors={unique_authors}, top_commit_share={dominant_commit_ratio}, top_line_share={dominant_line_ratio}",
+                "threshold": "unique_authors >= 2",
+                "verdict": "Multiple distinct git contributors detected; triggers a neutral personal-scope ownership probe rather than inferring non-authorship.",
+                "source": "Internal design rule: multi-contributor or forked repositories require verifying personal module/commit scope without penalizing collaboration.",
+            }
+        )
+
     if all_hits:
         heuristics.append(
             {
@@ -2081,4 +2115,6 @@ def analyze_repository(
         operator_mutants=operator_mutants,
         test_assertions=test_assertions,
         style_shifts=style_shifts,
+        dominant_author_commit_ratio=dominant_commit_ratio,
+        dominant_author_line_ratio=dominant_line_ratio,
     )
