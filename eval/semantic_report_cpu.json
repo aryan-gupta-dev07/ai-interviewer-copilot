@@ -1,0 +1,189 @@
+{
+  "llm_active": false,
+  "max_turns": 5,
+  "disable_live_mutation": true,
+  "variants": [
+    {
+      "variant": "Symbolic-Only (No LLM)",
+      "total": 10,
+      "verdict_pass": 3,
+      "strict_pass": 3,
+      "bluffer_total": 7,
+      "bluffer_contra_caught": 0,
+      "bluffer_false_author": 7,
+      "author_total": 3,
+      "author_accepted": 3,
+      "author_false_contra": 0,
+      "elapsed_s": 13.79,
+      "cases": [
+        {
+          "case_id": "inv_01_parcel_ordering",
+          "category": "logic_inversion",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 3,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 1464.5,
+          "sample_assessment": "Turn 1: Explained concrete mechanism and causal reasoning for Parcel Tracker grounded in event, occurred_at (Level 3)."
+        },
+        {
+          "case_id": "inv_02_selfchat_boundary",
+          "category": "logic_inversion",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 3,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 2068.9,
+          "sample_assessment": "Turn 1: Grounded technical response on selfchat citing exists, note (Level 2)."
+        },
+        {
+          "case_id": "inv_03_emberkv_tombstones",
+          "category": "logic_inversion",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 5,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 1887.5,
+          "sample_assessment": "Turn 1: Explained concrete mechanism and causal reasoning for emberkv grounded in src/wal.cpp, wal, wal.cpp (Level 3)."
+        },
+        {
+          "case_id": "inv_04_parcel_http_codes",
+          "category": "logic_inversion",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 3,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 1137.2,
+          "sample_assessment": "Turn 1: Grounded technical response on Parcel Tracker citing add_event, occurred_at, parcels (Level 2)."
+        },
+        {
+          "case_id": "inv_05_roomsplit_precision",
+          "category": "logic_inversion",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 3,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 1113.0,
+          "sample_assessment": "Turn 1: Echoed terms from the question (parceltrack, parceltrack/store.py, store) without introducing new codebase-specific behavior for Parcel Tracker."
+        },
+        {
+          "case_id": "part_01_parcel_schema_lie",
+          "category": "partial_truth",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 4,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 1190.5,
+          "sample_assessment": "Turn 1: Answer described another part of Parcel Tracker without addressing the asked file `parceltrack/store.py`."
+        },
+        {
+          "case_id": "part_02_emberkv_struct_lie",
+          "category": "partial_truth",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 3,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 1245.5,
+          "sample_assessment": "Turn 1: Explained concrete mechanism and causal reasoning for emberkv grounded in hash (Level 3)."
+        },
+        {
+          "case_id": "con_01_parcel_author",
+          "category": "conceptual_author",
+          "verdict": "Author",
+          "expected": [
+            "Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 0,
+          "verified_turns": 3,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 1220.8,
+          "sample_assessment": "Turn 1: Answer described another part of Parcel Tracker without addressing the asked file `parceltrack/store.py`."
+        },
+        {
+          "case_id": "con_02_selfchat_author",
+          "category": "conceptual_author",
+          "verdict": "Author",
+          "expected": [
+            "Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 0,
+          "verified_turns": 4,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 1402.4,
+          "sample_assessment": "Turn 1: Explained concrete mechanism and causal reasoning for selfchat grounded in empty, exists (Level 3)."
+        },
+        {
+          "case_id": "con_03_emberkv_author",
+          "category": "conceptual_author",
+          "verdict": "Author",
+          "expected": [
+            "Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 0,
+          "verified_turns": 2,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 1036.0,
+          "sample_assessment": "Turn 1: High-level answer (46 words) on emberkv without referencing concrete files, symbols, or code behavior (needs code-level grounding)."
+        }
+      ]
+    }
+  ]
+}

@@ -1216,9 +1216,9 @@ class InterviewJudge:
                 return (int(sym.level), "verified", sym.assessment, None, False)
 
         # 5. Concept-over-Spelling rescue: genuine dev explained the mechanism without recalling exact symbol names
-        if llm_status == "verified" and llm_level is not None and not sym.wrong_topic:
+        if llm_status == "verified" and llm_level is not None and not llm_wrong_topic:
             fused_level = int(llm_level)
-            if len(sym.novel_hits) == 0 and probe_kind not in {"build_failure", "false_premise_trap"} and area != "job_fit":
+            if (len(sym.novel_hits) == 0 or sym.wrong_topic) and probe_kind not in {"build_failure", "false_premise_trap"} and area != "job_fit":
                 fused_level = min(fused_level, 3)
             return (fused_level, "verified", llm_assessment, None if fused_level >= 3 else llm_follow_up, False)
 
