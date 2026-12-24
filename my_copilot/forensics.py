@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .mutation_runner import verify_mutants_in_sandbox
+
 import ast
 import json
 import math
@@ -488,6 +490,10 @@ class OperatorMutant:
     mutated_op: str
     mutated_line: str
     mutation_kind: str  # boundary_off_by_one | equality_flip
+    exec_status: str = "not_run"  # not_run | killed | timeout | survived | skipped
+    failing_test: str | None = None
+    failure_snippet: str | None = None
+    exec_ms: float = 0.0
 
 
 @dataclass
@@ -557,6 +563,7 @@ class RepoForensics:
     bm25_index: CodeBM25Index | None = None
     skipped_junk_files: int = 0
     operator_mutants: list[OperatorMutant] = field(default_factory=list)
+    mutation_exec_summary: dict[str, int] = field(default_factory=dict)
     test_assertions: list[TestAssertionAnchor] = field(default_factory=list)
     style_shifts: list[StyleShiftSignal] = field(default_factory=list)
     dominant_author_commit_ratio: float = 1.0
@@ -1982,6 +1989,18 @@ def analyze_repository(
         primary_lang, source_files, imports, file_map, symbols
     )
     operator_mutants = _extract_operator_mutants(source_files, file_map, symbols)
+    mutation_exec_summary = verify_mutants_in_sandbox(
+        repo_path=repo_path,
+        primary_lang=primary_lang,
+        build_result=build_info,
+        mutants=operator_mutants,
+        max_mutants=4,
+        per_mutant_timeout_s=4.0,
+        repo_budget_s=10.0,
+    )
+    if mutation_exec_summary.get("tested", 0) > 0:
+        _mut_rank = {"killed": 0, "timeout": 1, "survived": 2, "not_run": 3, "skipped": 4}
+        operator_mutants.sort(key=lambda m: _mut_rank.get(m.exec_status, 2))
     test_assertions = _extract_test_assertions(source_files, test_files, file_map, symbols)
     style_shifts = _extract_style_shifts(primary_lang, source_files, file_map)
 
@@ -2113,6 +2132,7 @@ def analyze_repository(
         bm25_index=bm25_index,
         skipped_junk_files=skipped_junk,
         operator_mutants=operator_mutants,
+        mutation_exec_summary=mutation_exec_summary,
         test_assertions=test_assertions,
         style_shifts=style_shifts,
         dominant_author_commit_ratio=dominant_commit_ratio,

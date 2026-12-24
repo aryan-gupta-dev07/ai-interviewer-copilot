@@ -1220,8 +1220,15 @@ def _build_project_statements(
                 deep_evs.append(vault.cite_commit(repo, ev0.later_sha))
         if forensics.operator_mutants:
             m0: OperatorMutant = forensics.operator_mutants[0]
+            msum = forensics.mutation_exec_summary or {}
+            if msum.get("tested", 0) > 0:
+                killed_n = msum.get("killed", 0) + msum.get("timeout", 0)
+                surv_n = msum.get("survived", 0)
+                exec_tag = f", verified via execution: {killed_n}/{msum['tested']} killed, {surv_n} survived"
+            else:
+                exec_tag = ""
             deep_parts.append(
-                f"{len(forensics.operator_mutants)} concrete operator mutant(s) (e.g. `{m0.path}:{m0.line_no}` `{m0.original_op}`->`{m0.mutated_op}`)"
+                f"{len(forensics.operator_mutants)} concrete operator mutant(s) (e.g. `{m0.path}:{m0.line_no}` `{m0.original_op}`->`{m0.mutated_op}`{exec_tag})"
             )
             if not deep_evs:
                 deep_evs.append(_safe_cite_code(vault, repo, repo_files, m0.path, m0.start_line, m0.end_line))
@@ -1703,25 +1710,60 @@ def _compile_probes_for_project(
         test_ev = _safe_cite_code(vault, repo, repo_files, matching_test, 1, 20) if matching_test else None
         mut_evs = vault.filter_valid([mut_ev, test_ev])
         if mut_evs:
-            test_suffix = f" and which case in `{matching_test}` would fail first?" if matching_test else " and what exact wrong output or crash would happen?"
+            if mut.exec_status in {"killed", "timeout"}:
+                test_suffix = f" and which case in `{matching_test}` would fail first?" if matching_test else " and what exact wrong output or crash would happen?"
+                q_text = _one_line(
+                    f"In {project.name}, look at `{_shorten(mut.original_line, 75)}` inside `{mut.symbol}` (`{mut.path}`, line {mut.line_no}) - "
+                    f"if we changed `{mut.original_op}` to `{mut.mutated_op}`, which concrete input or boundary case would break first{test_suffix}"
+                )
+                r_text = _one_line(
+                    f"Execution-verified operator-mutant probe ({mut.path}:{mut.line_no}, {mut.original_op}->{mut.mutated_op}, {mut.exec_status} in {mut.exec_ms:.0f}ms). Author expects: exact boundary input and failure symptom | Bluffer: vague 'tests would fail'."
+                )
+                gt_parts = [
+                    f"Line {mut.line_no} of {mut.path} ({mut.symbol}): `{mut.original_line}` mutated to `{mut.mutated_line}` ({mut.mutation_kind}).",
+                    f"Execution status: {mut.exec_status} ({mut.exec_ms:.0f}ms).",
+                ]
+                if mut.failing_test:
+                    gt_parts.append(f"Failing test: {mut.failing_test}.")
+                if mut.failure_snippet:
+                    gt_parts.append(f"Observed failure: {mut.failure_snippet}")
+                gt_text = " ".join(gt_parts)
+                mut_prio = 88 + rank_bonus
+            elif mut.exec_status == "survived":
+                q_text = _one_line(
+                    f"In {project.name}, look at `{_shorten(mut.original_line, 75)}` inside `{mut.symbol}` (`{mut.path}`, line {mut.line_no}) - "
+                    f"changing `{mut.original_op}` to `{mut.mutated_op}` still passes the existing test suite. Is this an equivalent mutant, or what untested boundary input would expose a bug?"
+                )
+                r_text = _one_line(
+                    f"Survived operator-mutant probe ({mut.path}:{mut.line_no}, {mut.original_op}->{mut.mutated_op}, tests passed). Author expects: explain semantic equivalence or identify missing boundary test | Bluffer: falsely claims existing tests fail."
+                )
+                gt_text = (
+                    f"Line {mut.line_no} of {mut.path} ({mut.symbol}): `{mut.original_line}` mutated to `{mut.mutated_line}` ({mut.mutation_kind}). "
+                    f"Execution status: survived ({mut.exec_ms:.0f}ms). Existing test suite passed; candidate should distinguish equivalence from missing test coverage."
+                )
+                mut_prio = 86 + rank_bonus
+            else:
+                test_suffix = f" and which case in `{matching_test}` would fail first?" if matching_test else " and what exact wrong output or crash would happen?"
+                q_text = _one_line(
+                    f"In {project.name}, look at `{_shorten(mut.original_line, 75)}` inside `{mut.symbol}` (`{mut.path}`, line {mut.line_no}) - "
+                    f"if we changed `{mut.original_op}` to `{mut.mutated_op}`, which concrete input or boundary case would break first{test_suffix}"
+                )
+                r_text = _one_line(
+                    f"Concrete operator-mutant probe ({mut.path}:{mut.line_no}, {mut.original_op}->{mut.mutated_op}). Author expects: exact boundary input and failure symptom | Bluffer: vague 'tests would fail'."
+                )
+                gt_text = f"Line {mut.line_no} of {mut.path} ({mut.symbol}): `{mut.original_line}` mutated to `{mut.mutated_line}` ({mut.mutation_kind})."
+                mut_prio = 86 + rank_bonus
             probes.append(
                 ProbeQuestion(
-                    question=_one_line(
-                        f"In {project.name}, look at `{_shorten(mut.original_line, 75)}` inside `{mut.symbol}` (`{mut.path}`, line {mut.line_no}) - "
-                        f"if we changed `{mut.original_op}` to `{mut.mutated_op}`, which concrete input or boundary case would break first{test_suffix}"
-                    ),
-                    reason=_one_line(
-                        f"Concrete operator-mutant probe ({mut.path}:{mut.line_no}, {mut.original_op}->{mut.mutated_op}). Author expects: exact boundary input & failure symptom | Bluffer: vague 'tests would fail'."
-                    ),
+                    question=q_text,
+                    reason=r_text,
                     area="design_reasoning",
                     project=project.name,
                     level=4,
-                    priority=86 + rank_bonus,
+                    priority=mut_prio,
                     evidence=mut_evs,
                     probe_kind="operator_mutant",
-                    ground_truth_hint=(
-                        f"Line {mut.line_no} of {mut.path} ({mut.symbol}): `{mut.original_line}` mutated to `{mut.mutated_line}` ({mut.mutation_kind})."
-                    ),
+                    ground_truth_hint=gt_text,
                 )
             )
     else:
