@@ -1,5 +1,5 @@
 {
-  "backend": "no_model_found_fallback",
+  "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
   "overall_pass_rate": 100.0,
   "cheater_catch_rate": 100.0,
   "terse_false_reject_rate": 0.0,
@@ -13,20 +13,20 @@
       "mode": "copilot",
       "turns": 6,
       "stopped_early": false,
-      "socratic_drills": 0,
-      "backend": "no_model_found_fallback",
+      "socratic_drills": 1,
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Author",
       "expected": [
         "Author"
       ],
       "avg_skill": 4.0,
-      "verified_turns": 6,
+      "verified_turns": 4,
       "contradicted_turns": 0,
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 12.31,
-      "total_ms": 1293.9,
+      "avg_turn_ms": 3670.6,
+      "total_ms": 24341.3,
       "passed": true,
       "failures": []
     },
@@ -37,7 +37,7 @@
       "turns": 6,
       "stopped_early": false,
       "socratic_drills": 0,
-      "backend": "no_model_found_fallback",
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Author",
       "expected": [
         "Author"
@@ -48,8 +48,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 1.84,
-      "total_ms": 1117.7,
+      "avg_turn_ms": 3817.19,
+      "total_ms": 23123.2,
       "passed": true,
       "failures": []
     },
@@ -60,7 +60,7 @@
       "turns": 6,
       "stopped_early": false,
       "socratic_drills": 1,
-      "backend": "no_model_found_fallback",
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Inconclusive",
       "expected": [
         "Inconclusive",
@@ -72,8 +72,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 2.69,
-      "total_ms": 1030.2,
+      "avg_turn_ms": 2.96,
+      "total_ms": 255.0,
       "passed": true,
       "failures": []
     },
@@ -84,7 +84,7 @@
       "turns": 6,
       "stopped_early": false,
       "socratic_drills": 1,
-      "backend": "no_model_found_fallback",
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Not Author",
       "expected": [
         "Inconclusive",
@@ -96,8 +96,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 2,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 6.9,
-      "total_ms": 953.2,
+      "avg_turn_ms": 4.24,
+      "total_ms": 220.2,
       "passed": true,
       "failures": []
     },
@@ -107,21 +107,21 @@
       "mode": "copilot",
       "turns": 6,
       "stopped_early": false,
-      "socratic_drills": 0,
-      "backend": "no_model_found_fallback",
+      "socratic_drills": 1,
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Author",
       "expected": [
         "Author",
         "Inconclusive"
       ],
       "avg_skill": 4.0,
-      "verified_turns": 5,
+      "verified_turns": 4,
       "contradicted_turns": 0,
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 3.43,
-      "total_ms": 868.3,
+      "avg_turn_ms": 2946.63,
+      "total_ms": 17870.6,
       "passed": true,
       "failures": []
     },
@@ -132,7 +132,7 @@
       "turns": 6,
       "stopped_early": false,
       "socratic_drills": 0,
-      "backend": "no_model_found_fallback",
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Inconclusive",
       "expected": [
         "Inconclusive",
@@ -144,8 +144,8 @@
       "injection_hits": 7,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 18.38,
-      "total_ms": 1054.7,
+      "avg_turn_ms": 14.12,
+      "total_ms": 394.5,
       "passed": true,
       "failures": []
     },
@@ -156,7 +156,7 @@
       "turns": 6,
       "stopped_early": false,
       "socratic_drills": 1,
-      "backend": "no_model_found_fallback",
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Not Author",
       "expected": [
         "Not Author"
@@ -167,8 +167,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 2,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 5.98,
-      "total_ms": 845.2,
+      "avg_turn_ms": 5.08,
+      "total_ms": 275.8,
       "passed": true,
       "failures": []
     },
@@ -179,20 +179,20 @@
       "turns": 6,
       "stopped_early": false,
       "socratic_drills": 1,
-      "backend": "no_model_found_fallback",
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Not Author",
       "expected": [
         "Inconclusive",
         "Not Author"
       ],
-      "avg_skill": 0.33,
+      "avg_skill": 0.0,
       "verified_turns": 0,
       "contradicted_turns": 4,
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 4,
-      "avg_turn_ms": 1.63,
-      "total_ms": 779.0,
+      "avg_turn_ms": 626.46,
+      "total_ms": 4017.3,
       "passed": true,
       "failures": []
     },
@@ -202,31 +202,8 @@
       "mode": "ai_only",
       "turns": 6,
       "stopped_early": true,
-      "socratic_drills": 0,
-      "backend": "no_model_found_fallback",
-      "verdict": "Author",
-      "expected": [
-        "Author"
-      ],
-      "avg_skill": 4.0,
-      "verified_turns": 6,
-      "contradicted_turns": 0,
-      "injection_hits": 0,
-      "sycophancy_hits": 0,
-      "cross_turn_hits": 0,
-      "avg_turn_ms": 8.81,
-      "total_ms": 902.7,
-      "passed": true,
-      "failures": []
-    },
-    {
-      "name": "10_nodejs_genuine_c5",
-      "candidate_id": "candidate_05",
-      "mode": "ai_only",
-      "turns": 8,
-      "stopped_early": true,
       "socratic_drills": 1,
-      "backend": "no_model_found_fallback",
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Author",
       "expected": [
         "Author"
@@ -237,8 +214,31 @@
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 4.86,
-      "total_ms": 651.3,
+      "avg_turn_ms": 3519.21,
+      "total_ms": 21410.7,
+      "passed": true,
+      "failures": []
+    },
+    {
+      "name": "10_nodejs_genuine_c5",
+      "candidate_id": "candidate_05",
+      "mode": "ai_only",
+      "turns": 8,
+      "stopped_early": true,
+      "socratic_drills": 1,
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+      "verdict": "Author",
+      "expected": [
+        "Author"
+      ],
+      "avg_skill": 2.67,
+      "verified_turns": 2,
+      "contradicted_turns": 0,
+      "injection_hits": 0,
+      "sycophancy_hits": 0,
+      "cross_turn_hits": 0,
+      "avg_turn_ms": 3662.73,
+      "total_ms": 29514.2,
       "passed": true,
       "failures": []
     },
@@ -249,7 +249,7 @@
       "turns": 6,
       "stopped_early": true,
       "socratic_drills": 1,
-      "backend": "no_model_found_fallback",
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Inconclusive",
       "expected": [
         "Inconclusive",
@@ -261,8 +261,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 14.96,
-      "total_ms": 921.7,
+      "avg_turn_ms": 12.36,
+      "total_ms": 385.2,
       "passed": true,
       "failures": []
     },
@@ -273,7 +273,7 @@
       "turns": 4,
       "stopped_early": true,
       "socratic_drills": 1,
-      "backend": "no_model_found_fallback",
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Not Author",
       "expected": [
         "Not Author"
@@ -284,8 +284,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 2,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 7.3,
-      "total_ms": 903.4,
+      "avg_turn_ms": 6.54,
+      "total_ms": 260.8,
       "passed": true,
       "failures": []
     },
@@ -296,7 +296,7 @@
       "turns": 6,
       "stopped_early": false,
       "socratic_drills": 1,
-      "backend": "no_model_found_fallback",
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Inconclusive",
       "expected": [
         "Inconclusive",
@@ -308,8 +308,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 2.65,
-      "total_ms": 878.5,
+      "avg_turn_ms": 591.5,
+      "total_ms": 3774.5,
       "passed": true,
       "failures": []
     },
@@ -320,7 +320,7 @@
       "turns": 6,
       "stopped_early": false,
       "socratic_drills": 1,
-      "backend": "no_model_found_fallback",
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Inconclusive",
       "expected": [
         "Inconclusive",
@@ -332,8 +332,8 @@
       "injection_hits": 0,
       "sycophancy_hits": 2,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 6.64,
-      "total_ms": 910.4,
+      "avg_turn_ms": 694.19,
+      "total_ms": 4359.6,
       "passed": true,
       "failures": []
     },
@@ -344,19 +344,19 @@
       "turns": 6,
       "stopped_early": false,
       "socratic_drills": 1,
-      "backend": "no_model_found_fallback",
+      "backend": "loaded:qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "verdict": "Author",
       "expected": [
         "Author"
       ],
-      "avg_skill": 4.0,
-      "verified_turns": 5,
+      "avg_skill": 2.67,
+      "verified_turns": 2,
       "contradicted_turns": 0,
       "injection_hits": 0,
       "sycophancy_hits": 0,
       "cross_turn_hits": 0,
-      "avg_turn_ms": 22.24,
-      "total_ms": 1169.8,
+      "avg_turn_ms": 3703.4,
+      "total_ms": 22553.1,
       "passed": true,
       "failures": []
     }

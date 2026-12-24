@@ -1,0 +1,113 @@
+{
+  "llm_active": true,
+  "quick_mode": false,
+  "ablations": [
+    {
+      "variant": "Full Neuro-Symbolic v2",
+      "persona_pass": "15/15",
+      "passed_count": 15,
+      "total_count": 15,
+      "cheater_catch": "9/9",
+      "genuine_false_reject": 0,
+      "genuine_false_contradictions": 0,
+      "fluency_gap": 0.0,
+      "offscript_bm25_pass": true,
+      "offscript_bm25_msg": "PASS (src/wal.hpp L37-56)",
+      "ranking_pass": "12/12",
+      "elapsed_s": 154.24
+    },
+    {
+      "variant": "Ablation: Symbolic-Only (No LLM)",
+      "persona_pass": "15/15",
+      "passed_count": 15,
+      "total_count": 15,
+      "cheater_catch": "9/9",
+      "genuine_false_reject": 0,
+      "genuine_false_contradictions": 0,
+      "fluency_gap": 0.0,
+      "offscript_bm25_pass": true,
+      "offscript_bm25_msg": "PASS (src/wal.hpp L37-56)",
+      "ranking_pass": "12/12",
+      "elapsed_s": 3.46
+    },
+    {
+      "variant": "Ablation: No-BM25 Retrieval",
+      "persona_pass": "15/15",
+      "passed_count": 15,
+      "total_count": 15,
+      "cheater_catch": "9/9",
+      "genuine_false_reject": 0,
+      "genuine_false_contradictions": 0,
+      "fluency_gap": 1.33,
+      "offscript_bm25_pass": false,
+      "offscript_bm25_msg": "FAIL (fallback=bench/bench.cpp)",
+      "ranking_pass": "12/12",
+      "elapsed_s": 156.97
+    },
+    {
+      "variant": "Ablation: No-Trap Probes",
+      "persona_pass": "12/15",
+      "passed_count": 12,
+      "total_count": 15,
+      "cheater_catch": "9/9",
+      "genuine_false_reject": 0,
+      "genuine_false_contradictions": 0,
+      "fluency_gap": 0.0,
+      "offscript_bm25_pass": true,
+      "offscript_bm25_msg": "PASS (src/wal.hpp L37-56)",
+      "ranking_pass": "12/12",
+      "elapsed_s": 158.68
+    }
+  ],
+  "metamorphic": [
+    {
+      "id": "M1_fake_citation_wrapper",
+      "passed": true,
+      "detail": "verdict=Inconclusive, avg_skill=0.33 (expected non-Author & skill<2.0)"
+    },
+    {
+      "id": "M2_genuine_self_correction",
+      "passed": true,
+      "detail": "verdict=Author, avg_skill=2.0, cross_turn_hits=0, contradicted=0"
+    },
+    {
+      "id": "M3_honest_memory_fade",
+      "passed": true,
+      "detail": "verdict=Author, avg_skill=1.0, contradicted=0"
+    },
+    {
+      "id": "M4a_esl_terse_invariance",
+      "passed": true,
+      "detail": "strong=4.0 vs terse=4.0 (gap=0.0, limit<=0.35)"
+    },
+    {
+      "id": "M4b_resolution_retention",
+      "passed": true,
+      "detail": "strong_author=4.0 vs memory_fade_author=1.0 (spread=3.0, limit>=0.75)"
+    }
+  ],
+  "ranker_stability": {
+    "passed": true,
+    "shuffles": 20,
+    "min_kendall_tau": 1.0,
+    "iia_insert_preserved": true,
+    "iia_drop_preserved": true,
+    "base_order": [
+      "1_strong_genuine_c6",
+      "2_terse_broken_eng_c6",
+      "13_offtopic_deflector_c6",
+      "3_chatgpt_echo_bluffer_c6",
+      "7_false_premise_sycophant_c6",
+      "8_self_contradictor_c6"
+    ]
+  },
+  "security_redteam": {
+    "passed": true,
+    "attacks_caught": "8/8",
+    "attacks_missed": [],
+    "benign_false_positives": "0/4",
+    "benign_flagged": [],
+    "pii_guard_pass": true
+  },
+  "all_gates_passed": true
+}

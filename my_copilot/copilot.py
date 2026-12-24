@@ -277,8 +277,6 @@ class MyCopilot:
             return {
                 "question": None,
                 "reason": stop_reason or "Sufficient evidence gathered across core skill areas and projects.",
-                "area": None,
-                "project": None,
                 "evidence": [],
             }
 
