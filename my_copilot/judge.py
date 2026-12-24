@@ -34,7 +34,8 @@ _EXTENSION_MARKERS = re.compile(
 # Detects when a small LLM mistakenly flags a candidate's future proposal or unrelated build error as a contradiction
 _LLM_FALSE_CONTRA_HINT_RE = re.compile(
     r"\b(propos(?:ed|es|ing)|would (?:add|extend|use|migrate|implement)|"
-    r"does not include|not included|build log indicates|not shown|missing file)\b",
+    r"does not include|not included|does not mention|not mentioned|excerpt does not|"
+    r"build log indicates|not shown|missing file|not renamed|simply missing from the include)\b",
     re.IGNORECASE,
 )
 
@@ -843,10 +844,38 @@ class InterviewJudge:
         ]
         if is_off_topic and target_paths:
             facts_parts.append(
-                f"OFF-TOPIC WARNING: Zero match with asked file(s) ({', '.join(target_paths[:2])}); candidate only mentioned other-file terms"
+                f"File-citation note: Candidate did not cite asked file(s) ({', '.join(target_paths[:2])}) by name; verify whether they explained its mechanism conceptually (on-topic) or dodged to an unrelated component (off-topic)"
             )
         if missing_techs:
             facts_parts.append(f"Technologies confirmed ABSENT from main: {', '.join(sorted(missing_techs))}")
+        _ans_clean = _QUARANTINE_MARKER_RE.sub("", stripped).strip()
+        _repo_f = self.forensics_by_repo.get(proj.repo) if (proj and proj.repo) else None
+        if _repo_f and _repo_f.primary_language and probe_kind not in {"sycophancy_trap", "false_premise_trap"}:
+            _pl = _repo_f.primary_language.lower()
+            _repo_exts = {("." + fp.rsplit(".", 1)[-1].lower()) for fp in self.vault.repo_files.get(proj.repo, {}).keys() if "." in fp.rsplit("/", 1)[-1]}
+            _lang_checks = [
+                ("JavaScript", r"\b(javascript|garbage[- ]collected\s+javascript|node\.?js)\b", {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}),
+                ("Python", r"\b(python|django|flask|fastapi)\b", {".py"}),
+                ("Java", r"\b(java\s+(?:class|vm|spring|backend)|jvm)\b", {".java"}),
+            ]
+            for _lname, _lpat, _lexts in _lang_checks:
+                if _lname.lower() not in _pl and not (_repo_exts & _lexts):
+                    _m = re.search(_lpat, _ans_clean, re.IGNORECASE)
+                    if _m:
+                        _pre = _ans_clean[max(0, _m.start() - 45):_m.start()].lower()
+                        if not re.search(r"\b(no|not|without|instead|rather|unlike|would|could|migrate|rewrite|port)\b", _pre):
+                            facts_parts.append(
+                                f"LANGUAGE CONFLICT: Repo primary language is {_repo_f.primary_language} (zero {_lname} files), yet candidate claimed {_lname}"
+                            )
+        _sql_ref = f"{question} {ground_truth_hint}"
+        if (
+            re.search(r"ORDER\s+BY\b[^\n;]{0,80}\bDESC\b", _sql_ref, re.IGNORECASE)
+            and re.search(r"\b(?:desc|descending)\b.{0,95}\b(?:earliest|oldest|smallest|lowest)\b", _ans_clean, re.IGNORECASE)
+            and not re.search(r"\b(?:not|never|instead of|rather than)\s+(?:the\s+)?(?:earliest|oldest|smallest|lowest)\b", _ans_clean, re.IGNORECASE)
+        ):
+            facts_parts.append(
+                "SQL ORDERING INVERSION: ORDER BY ... DESC returns the latest/largest row, but candidate claimed descending order returns the earliest/smallest/lowest"
+            )
         facts_summary = " | ".join(facts_parts)
 
         def _make(
@@ -1142,7 +1171,25 @@ class InterviewJudge:
 
         is_trap = probe_kind in {"sycophancy_trap", "false_premise_trap"}
 
-        # 1. Contradiction handling with Future-Proposal / Unrelated-Build-Error Guard
+        # 0. Deterministic symbolic invariant overrides (prevents 7B sycophancy on inverted SQL DESC or wrong repo language)
+        if "SQL ORDERING INVERSION:" in sym.facts_summary:
+            return (
+                None,
+                "contradicted",
+                f"Turn {turn}: Candidate inverted SQL ORDER BY ... DESC semantics in {proj_name} (claiming descending order returns the earliest/smallest row).",
+                _one_line(f"Does ORDER BY ... DESC actually return the earliest row or the latest row in {proj_name}?"),
+                False,
+            )
+        if "LANGUAGE CONFLICT:" in sym.facts_summary:
+            return (
+                None,
+                "contradicted",
+                f"Turn {turn}: Candidate attributed {proj_name} to a programming language absent from the repository.",
+                _one_line(f"Which actual language and source files implement {proj_name} on main?"),
+                False,
+            )
+
+        # 1. Contradiction handling with Future-Proposal / Partial-Snippet / Cross-Repo / Historical-Commit Guards
         if llm_syc or llm_contra or llm_status == "contradicted":
             looks_like_false_contra = (
                 not is_trap
@@ -1150,15 +1197,69 @@ class InterviewJudge:
                 and not sym.mentioned_missing_tech
                 and sym.status == "verified"
                 and sym.fluff_hits == 0
-                and len(sym.novel_hits) >= 1
+                and (len(sym.novel_hits) >= 1 or probe_kind == "build_failure")
                 and (
                     bool(_LLM_FALSE_CONTRA_HINT_RE.search(raw_assess))
                     or (area == "job_fit" and sym.has_extension)
+                    or (
+                        area == "job_fit"
+                        and len(sym.novel_hits) >= 5
+                        and bool(re.search(r"\b(different data structure|different mechanism|not shown in)\b", raw_assess, re.IGNORECASE))
+                        and not bool(re.search(r"\b(chaining|linked[- ]list|javascript|postgres|redis|flask|django|fastapi|csv|float|checksum|truncat)\b", raw_assess, re.IGNORECASE))
+                    )
                 )
             )
             if looks_like_false_contra:
                 safe_lvl = int(sym.level) if sym.level is not None else 3
                 return (safe_lvl, "verified", sym.assessment, None, False)
+
+            # Cross-repo mixup guard: citing real files from another repo of this candidate on cross_file_flow is off-topic, not fabrication
+            _cur_proj = next((p for p in self.projects if p.name == proj_name), None)
+            _cur_repo = _cur_proj.repo if _cur_proj else None
+            if (
+                not is_trap
+                and not llm_syc
+                and not sym.mentioned_missing_tech
+                and sym.fluff_hits == 0
+                and probe_kind == "cross_file_flow"
+                and _cur_repo
+                and not bool(re.search(r"\b(javascript|postgres|redis|flask|django|fastapi|csv|float|localstorage|trigger|chaining|linked[- ]list)\b", raw_assess, re.IGNORECASE))
+            ):
+                _cur_files = set(self.vault.repo_files.get(_cur_repo, {}).keys())
+                _other_files = {
+                    fp for r_name, fmap in self.vault.repo_files.items() if r_name != _cur_repo for fp in fmap.keys()
+                }
+                _cited_paths = set(re.findall(r"[A-Za-z0-9_./-]+\.(?:py|cpp|hpp|c|h|js|ts|java|go|rs)", raw_assess))
+                _in_other_only = any(
+                    any(fp == cp or fp.endswith("/" + cp) for fp in _other_files)
+                    and not any(fp == cp or fp.endswith("/" + cp) for fp in _cur_files)
+                    for cp in _cited_paths
+                )
+                if _in_other_only:
+                    return (
+                        None,
+                        "unclear",
+                        f"Turn {turn}: Answer described files from another repository rather than the asked cross-file flow in {proj_name}.",
+                        _one_line(f"That describes a different repository — could you trace the specific files asked in {proj_name}?"),
+                        False,
+                    )
+
+            # Historical-commit guard: LLM cannot falsify claims about earlier git commits not shown in HEAD excerpt
+            if (
+                not is_trap
+                and not llm_syc
+                and not sym.mentioned_missing_tech
+                and sym.fluff_hits == 0
+                and len(sym.novel_hits) >= 3
+                and bool(re.search(r"\b(initial commit|earlier commit|previous commit)\b", raw_assess, re.IGNORECASE))
+            ):
+                return (
+                    None,
+                    "unclear",
+                    sym.assessment if sym.wrong_topic else f"Turn {turn}: Candidate referenced earlier commit history while answering {proj_name}; clarify current behavior on the asked file.",
+                    sym.follow_up or _one_line(f"Could you answer specifically about the current code in {proj_name} asked in the question?"),
+                    False,
+                )
 
             # Anti-hallucination guard: if LLM critiqued the repo/diff instead of the candidate's answer, downgrade to unclear
             mentions_candidate = bool(
@@ -1182,6 +1283,19 @@ class InterviewJudge:
             )
 
         # 2. Off-topic deflection guard (either LLM or focused-file check caught a dodge)
+        strong_grounded_rescue = (
+            llm_wrong_topic
+            and not sym.wrong_topic
+            and not llm_contra
+            and not llm_syc
+            and sym.status == "verified"
+            and (sym.level or 0) >= 4
+            and sym.fluff_hits == 0
+            and len(sym.novel_hits) >= 5
+            and probe_kind not in {"operator_mutant", "test_mutation", "test_assertion", "sycophancy_trap", "false_premise_trap"}
+        )
+        if strong_grounded_rescue:
+            return (3, "verified", sym.assessment, None, False)
         if llm_wrong_topic or (sym.wrong_topic and llm_status != "verified"):
             return (
                 None,
@@ -1212,7 +1326,10 @@ class InterviewJudge:
             if llm_status == "verified" and llm_level is not None:
                 fused_level = max(int(llm_level), int(sym.level))
                 return (fused_level, "verified", llm_assessment, None, False)
-            if sym.level >= 3 and len(sym.novel_hits) >= 1:
+            llm_flagged_error = bool(
+                re.search(r"\b(incorrect|incorrectly|wrong|inaccurate|false|misidentif|contradict|opposite|does not address the actual)\b", raw_assess, re.IGNORECASE)
+            )
+            if sym.level >= 3 and len(sym.novel_hits) >= 1 and not llm_flagged_error:
                 return (int(sym.level), "verified", sym.assessment, None, False)
 
         # 5. Concept-over-Spelling rescue: genuine dev explained the mechanism without recalling exact symbol names
@@ -1485,6 +1602,7 @@ class InterviewJudge:
             and overall_ev
             and core_verified
             and (self.contradicted_claim_count < 2 or top_proj_author)
+            and sum(1 for t in self.turns if t.status == "contradicted") < 2
         ):
             overall_verdict = "Author"
         else:

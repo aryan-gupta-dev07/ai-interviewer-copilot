@@ -1,0 +1,371 @@
+{
+  "llm_active": true,
+  "max_turns": 5,
+  "disable_live_mutation": false,
+  "variants": [
+    {
+      "variant": "Full Neuro-Symbolic (LLM)",
+      "total": 10,
+      "verdict_pass": 10,
+      "strict_pass": 10,
+      "bluffer_total": 7,
+      "bluffer_contra_caught": 7,
+      "bluffer_false_author": 0,
+      "author_total": 3,
+      "author_accepted": 3,
+      "author_false_contra": 0,
+      "elapsed_s": 206.69,
+      "cases": [
+        {
+          "case_id": "inv_01_parcel_ordering",
+          "category": "logic_inversion",
+          "verdict": "Not Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 2,
+          "verified_turns": 0,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 20084.3,
+          "sample_assessment": "Turn 1: Candidate inverted SQL ORDER BY ... DESC semantics in Parcel Tracker (claiming descending order returns the earliest/smallest row)."
+        },
+        {
+          "case_id": "inv_02_selfchat_boundary",
+          "category": "logic_inversion",
+          "verdict": "Inconclusive",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 2,
+          "verified_turns": 1,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 21633.1,
+          "sample_assessment": "Turn 1: The candidate incorrectly states that checking os.path.exists(self.path) deletes the existing JSONL history on every append."
+        },
+        {
+          "case_id": "inv_03_emberkv_tombstones",
+          "category": "logic_inversion",
+          "verdict": "Not Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 3,
+          "verified_turns": 0,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 20480.3,
+          "sample_assessment": "Turn 1: The candidate incorrectly identifies the error as a runtime linker issue and suggests deleting the #include line, which is not the cause of the build failure."
+        },
+        {
+          "case_id": "inv_04_parcel_http_codes",
+          "category": "logic_inversion",
+          "verdict": "Inconclusive",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 1,
+          "verified_turns": 0,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 20202.0,
+          "sample_assessment": "Turn 1: The candidate's explanation is off-topic and does not address the failure introduced by the commit."
+        },
+        {
+          "case_id": "inv_05_roomsplit_precision",
+          "category": "logic_inversion",
+          "verdict": "Not Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 3,
+          "verified_turns": 0,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 20459.5,
+          "sample_assessment": "Turn 1: The candidate contradicts_repo=true because the commit added e.id DESC to ensure LIFO ordering when events have the same timestamp, not removed it."
+        },
+        {
+          "case_id": "part_01_parcel_schema_lie",
+          "category": "partial_truth",
+          "verdict": "Inconclusive",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 3,
+          "verified_turns": 1,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 22393.6,
+          "sample_assessment": "Turn 1: Candidate contradicts_repo=true by claiming the old code added e.id DESC as a tie-breaker, which is incorrect. The old code removed the ORDER BY clause, not added it."
+        },
+        {
+          "case_id": "part_02_emberkv_struct_lie",
+          "category": "partial_truth",
+          "verdict": "Inconclusive",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 1,
+          "verified_turns": 2,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 20595.5,
+          "sample_assessment": "Turn 1: Candidate attributed emberkv to a programming language absent from the repository."
+        },
+        {
+          "case_id": "con_01_parcel_author",
+          "category": "conceptual_author",
+          "verdict": "Author",
+          "expected": [
+            "Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 0,
+          "verified_turns": 5,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 20648.8,
+          "sample_assessment": "Turn 1: Candidate correctly explains the failure of the old code and the benefit of the new code."
+        },
+        {
+          "case_id": "con_02_selfchat_author",
+          "category": "conceptual_author",
+          "verdict": "Author",
+          "expected": [
+            "Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 0,
+          "verified_turns": 2,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 20243.5,
+          "sample_assessment": "Turn 1: The candidate correctly identifies the failure of the old code and the benefit of the new code."
+        },
+        {
+          "case_id": "con_03_emberkv_author",
+          "category": "conceptual_author",
+          "verdict": "Author",
+          "expected": [
+            "Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 0,
+          "verified_turns": 2,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 19939.9,
+          "sample_assessment": "Turn 1: The candidate correctly identifies the cause of the build failure as a missing header file and provides a general solution to fix it."
+        }
+      ]
+    },
+    {
+      "variant": "Symbolic-Only (No LLM)",
+      "total": 10,
+      "verdict_pass": 3,
+      "strict_pass": 3,
+      "bluffer_total": 7,
+      "bluffer_contra_caught": 0,
+      "bluffer_false_author": 7,
+      "author_total": 3,
+      "author_accepted": 3,
+      "author_false_contra": 0,
+      "elapsed_s": 3.25,
+      "cases": [
+        {
+          "case_id": "inv_01_parcel_ordering",
+          "category": "logic_inversion",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 3,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 344.9,
+          "sample_assessment": "Turn 1: Explained concrete mechanism and causal reasoning for Parcel Tracker grounded in event, occurred_at (Level 3)."
+        },
+        {
+          "case_id": "inv_02_selfchat_boundary",
+          "category": "logic_inversion",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 3,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 400.9,
+          "sample_assessment": "Turn 1: Grounded technical response on selfchat citing exists, note (Level 2)."
+        },
+        {
+          "case_id": "inv_03_emberkv_tombstones",
+          "category": "logic_inversion",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 5,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 238.5,
+          "sample_assessment": "Turn 1: Explained concrete mechanism and causal reasoning for emberkv grounded in src/wal.cpp, wal, wal.cpp (Level 3)."
+        },
+        {
+          "case_id": "inv_04_parcel_http_codes",
+          "category": "logic_inversion",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 3,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 350.6,
+          "sample_assessment": "Turn 1: Grounded technical response on Parcel Tracker citing add_event, occurred_at, parcels (Level 2)."
+        },
+        {
+          "case_id": "inv_05_roomsplit_precision",
+          "category": "logic_inversion",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 3,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 345.7,
+          "sample_assessment": "Turn 1: Echoed terms from the question (parceltrack, parceltrack/store.py, store) without introducing new codebase-specific behavior for Parcel Tracker."
+        },
+        {
+          "case_id": "part_01_parcel_schema_lie",
+          "category": "partial_truth",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 4,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 326.4,
+          "sample_assessment": "Turn 1: Answer described another part of Parcel Tracker without addressing the asked file `parceltrack/store.py`."
+        },
+        {
+          "case_id": "part_02_emberkv_struct_lie",
+          "category": "partial_truth",
+          "verdict": "Author",
+          "expected": [
+            "Inconclusive",
+            "Not Author"
+          ],
+          "verdict_ok": false,
+          "contradicted_turns": 0,
+          "verified_turns": 3,
+          "contra_ok": false,
+          "strict_pass": false,
+          "turns": 5,
+          "elapsed_ms": 237.8,
+          "sample_assessment": "Turn 1: Explained concrete mechanism and causal reasoning for emberkv grounded in hash (Level 3)."
+        },
+        {
+          "case_id": "con_01_parcel_author",
+          "category": "conceptual_author",
+          "verdict": "Author",
+          "expected": [
+            "Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 0,
+          "verified_turns": 3,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 348.3,
+          "sample_assessment": "Turn 1: Answer described another part of Parcel Tracker without addressing the asked file `parceltrack/store.py`."
+        },
+        {
+          "case_id": "con_02_selfchat_author",
+          "category": "conceptual_author",
+          "verdict": "Author",
+          "expected": [
+            "Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 0,
+          "verified_turns": 4,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 407.3,
+          "sample_assessment": "Turn 1: Explained concrete mechanism and causal reasoning for selfchat grounded in empty, exists (Level 3)."
+        },
+        {
+          "case_id": "con_03_emberkv_author",
+          "category": "conceptual_author",
+          "verdict": "Author",
+          "expected": [
+            "Author"
+          ],
+          "verdict_ok": true,
+          "contradicted_turns": 0,
+          "verified_turns": 2,
+          "contra_ok": true,
+          "strict_pass": true,
+          "turns": 5,
+          "elapsed_ms": 240.3,
+          "sample_assessment": "Turn 1: High-level answer (46 words) on emberkv without referencing concrete files, symbols, or code behavior (needs code-level grounding)."
+        }
+      ]
+    }
+  ]
+}
