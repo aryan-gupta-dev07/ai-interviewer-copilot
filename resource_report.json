@@ -1,0 +1,65 @@
+{
+  "hardware": "Tesla T4, 15360 MiB",
+  "model": "/kaggle/working/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+  "peak_ram_mb": 851.9,
+  "peak_vram_mb": 2723.0,
+  "peak_vram_gb": 2.66,
+  "methods": {
+    "start": {
+      "calls": 3,
+      "min_s": 2.185,
+      "median_s": 2.185,
+      "mean_s": 2.215,
+      "max_s": 2.274,
+      "status": "PASS"
+    },
+    "suggest": {
+      "calls": 7,
+      "min_s": 0.0,
+      "median_s": 0.0,
+      "mean_s": 0.0,
+      "max_s": 0.0,
+      "status": "PASS"
+    },
+    "asked": {
+      "calls": 7,
+      "min_s": 0.0,
+      "median_s": 0.0,
+      "mean_s": 0.0,
+      "max_s": 0.0,
+      "status": "PASS"
+    },
+    "notes": {
+      "calls": 6,
+      "min_s": 0.0,
+      "median_s": 0.0,
+      "mean_s": 0.0,
+      "max_s": 0.0,
+      "status": "PASS"
+    },
+    "record": {
+      "calls": 7,
+      "min_s": 0.002,
+      "median_s": 0.022,
+      "mean_s": 0.019,
+      "max_s": 0.03,
+      "status": "PASS"
+    },
+    "report": {
+      "calls": 3,
+      "min_s": 0.0,
+      "median_s": 0.0,
+      "mean_s": 0.0,
+      "max_s": 0.0,
+      "status": "PASS"
+    },
+    "rank": {
+      "calls": 1,
+      "min_s": 0.001,
+      "median_s": 0.001,
+      "mean_s": 0.001,
+      "max_s": 0.001,
+      "status": "PASS"
+    }
+  }
+}
