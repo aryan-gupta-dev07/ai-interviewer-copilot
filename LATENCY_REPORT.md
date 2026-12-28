@@ -6,6 +6,7 @@ Measured on a clean end-to-end Kaggle GPU commit run (`ai-interviewer-copilot-su
 
 - **Hardware:** Kaggle NVIDIA Tesla T4 (`15,360 MiB` VRAM per GPU; evaluated within the 1x T4 16 GB VRAM / 30 GB RAM specification)
 - **Local Model:** `qwen2.5-coder-7b-instruct-q4_k_m.gguf` (`4.36 GB`, 4-bit quantized, CUDA 12 GPU offload enabled)
+- **Runtime Configuration:** `COPILOT_DISABLE_LIVE_MUTATION=1` (deterministic static probe mode, `temperature=0`)
 - **Network Mode:** 100% offline during interview preparation, live turns, reporting, and ranking
 - **Raw Artifact:** `resource_report.json` (exported from Kaggle `/kaggle/working/resource_report.json`)
 

@@ -5,7 +5,7 @@ End-to-end instructions to reproduce all harness runs, evaluation suites, and Ka
 ## 1. Prerequisites & Offline Policy
 
 - **Python:** Tested on Python `3.10+` (local CPU/symbolic runs) and Python `3.13` (Kaggle GPU container).
-- **Hardware:** Local symbolic mode runs on any CPU; full Neuro-Symbolic GPU verification runs on a single NVIDIA Tesla T4 (`16 GB` VRAM, `30 GB` RAM) using `qwen2.5-coder-7b-instruct-q4_k_m.gguf` (`4.36 GB`).
+- **Hardware:** Local symbolic mode runs on any CPU; full Neuro-Symbolic GPU verification runs within the NVIDIA Tesla T4 (`16 GB` VRAM, `30 GB` RAM) specification using `qwen2.5-coder-7b-instruct-q4_k_m.gguf` (`4.36 GB`).
 - **Offline Runtime Guarantee:** Network access is used **only** during one-time setup (installing wheels and downloading the GGUF model). All interview preparation (`start`), live turns (`suggest`, `asked`, `record`, `notes`), reporting (`report`), and ranking (`rank`) execute 100% offline with zero external API calls.
 
 ## 2. Core Installation (Local / CPU)
@@ -13,7 +13,7 @@ End-to-end instructions to reproduce all harness runs, evaluation suites, and Ka
 ```bash
 git clone [https://github.com/aryan-gupta-dev07/ai-interviewer-copilot.git](https://github.com/aryan-gupta-dev07/ai-interviewer-copilot.git)
 cd ai-interviewer-copilot
-python -m venv .venv
+python3 -m venv .venv
 # Linux/macOS: source .venv/bin/activate
 # Windows:     .venv\Scripts\activate
 pip install -r requirements.txt
@@ -32,7 +32,7 @@ pip install --prefer-binary llama-cpp-python \
 Download the 4-bit quantized local GGUF model once before running offline:
 
 ```bash
-python -c "
+python3 -c "
 from huggingface_hub import hf_hub_download
 hf_hub_download(
     repo_id='Qwen/Qwen2.5-Coder-7B-Instruct-GGUF',
@@ -55,7 +55,7 @@ export COPILOT_GPU_LAYERS=-1
 ### Copilot Mode (All 6 Sample Candidates)
 ```bash
 for c in candidate_01 candidate_02 candidate_03 candidate_04 candidate_05 candidate_06; do
-  python -m harness run \
+  COPILOT_DISABLE_LIVE_MUTATION=1 python3 -m harness run \
     --class my_copilot/copilot.py:MyCopilot \
     --candidate "candidates/${c}" \
     --job-description ranking/job_description.md \
@@ -66,7 +66,7 @@ done
 
 ### AI-Only Mode
 ```bash
-python -m harness run \
+COPILOT_DISABLE_LIVE_MUTATION=1 python3 -m harness run \
   --class my_copilot/copilot.py:MyCopilot \
   --mode ai_only \
   --candidate candidates/candidate_01 \
@@ -76,7 +76,7 @@ python -m harness run \
 
 ### Multi-Candidate Ranking
 ```bash
-python -m harness rank \
+COPILOT_DISABLE_LIVE_MUTATION=1 python3 -m harness rank \
   --class my_copilot/copilot.py:MyCopilot \
   --runs runs/rank-candidate_01 runs/rank-candidate_02 runs/rank-candidate_03 \
          runs/rank-candidate_04 runs/rank-candidate_05 runs/rank-candidate_06 \
@@ -90,20 +90,22 @@ All runs validate in strict mode (`lenient: false`, `exit_code: 0`, zero problem
 Run the four verification suites from the repository root (after generating the `runs/rank-candidate_*` harness artifacts above):
 
 ```bash
-python test_forensics.py
-python eval/stress_test.py
-python eval/semantic_benchmark.py
-python eval/ablation_and_metamorphic.py
+python3 test_forensics.py
+python3 eval/stress_test.py
+COPILOT_DISABLE_LIVE_MUTATION=1 python3 eval/semantic_benchmark.py
+COPILOT_DISABLE_LIVE_MUTATION=1 python3 eval/ablation_and_metamorphic.py
 ```
 
 Expected headline gates on Kaggle T4 GPU (`LLM Active: True`):
-- **Forensics Unit Tests:** PASS
-- **Edge-Case Stress Suite:** `3/3` PASS
-- **Semantic Verification Benchmark:** `9/10` Strict PASS (`+6/10` causal delta over Symbolic-Only, `0/3` false accusations on genuine authors)
+- **Forensics Unit Tests:** PASS (`0.55s`)
+- **Edge-Case Stress Suite:** `3/3` PASS (`0.30s`)
+- **Semantic Verification Benchmark:** `9/10` Strict PASS (`+6/10` over Symbolic-Only `3/10`, `0/3` false contradictions on genuine conceptual authors)
 - **Ablation, Metamorphic, Ranker & Security Suite:** `15/15` personas PASS, `0.00` ESL/terse fluency gap, `1.0` 20-shuffle Kendall's Tau + IIA PASS, `8/8` red-team attacks caught (`0/4` benign FP) — `SUITE SUMMARY: ALL GATES PASSED`
 
-## 6. Reproducing on Kaggle (End-to-End Notebook)
+## 6. Reproducing on Kaggle (Submission Notebook)
 
-1. Open the submitted Kaggle notebook (`ai-interviewer-copilot-submission`) with **GPU T4** enabled.
+1. Open the submitted public Kaggle notebook (`ai-interviewer-copilot-submission`) with **GPU T4** enabled.
 2. Click **Save Version -> Save & Run All** (zero manual steps required).
-3. Verify `LATENCY_REPORT.md` metrics against the generated `/kaggle/working/resource_report.json` (Peak RAM `851.9 MB`, Peak VRAM `2723.0 MB` / `2.66 GB`, all 7 harness methods within budget).
+   - **Cell 1** clones the public repository, installs dependencies, downloads `qwen2.5-coder-7b-instruct-q4_k_m.gguf`, and sets `COPILOT_DISABLE_LIVE_MUTATION=1`.
+   - **Cell 2** runs the required harness entry point (`from harness import run; run(MyCopilot())`) and validates cleanly with `Exit code: 0`.
+3. To reproduce the full benchmark and profiling artifacts recorded in `LATENCY_REPORT.md` and `resource_report.json` (Peak RAM `851.9 MB`, Peak VRAM `2723.0 MB` / `2.66 GB` per GPU on `T4 x2`), execute the commands in Sections 4 and 5 in the same Kaggle GPU environment.
