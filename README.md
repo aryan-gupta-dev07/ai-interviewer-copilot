@@ -82,7 +82,7 @@ COPILOT_DISABLE_LIVE_MUTATION=1 python3 eval/ablation_and_metamorphic.py
 ```
 
 ### 4. Notebook Submission Entry Point
-The submitted 2-cell Kaggle notebook clones the public repository, installs the GPU dependencies, downloads `qwen2.5-coder-7b-instruct-q4_k_m.gguf`, sets `COPILOT_DISABLE_LIVE_MUTATION=1`, and ends with the required harness entry point:
+The submitted 2-cell Kaggle notebook ([Kaggle Submission Notebook](https://www.kaggle.com/code/gupta2007/notebook87778a93f6)) clones the public repository, installs the GPU dependencies, downloads `qwen2.5-coder-7b-instruct-q4_k_m.gguf`, sets `COPILOT_DISABLE_LIVE_MUTATION=1`, and ends with the required harness entry point:
 ```python
 from harness import run
 run(MyCopilot())
